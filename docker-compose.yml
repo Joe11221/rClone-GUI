@@ -13,6 +13,10 @@ services:
       - ${RCLONE_CONFIG:-~/.config/rclone}:/root/.config/rclone
       # Mount the data you want to back up or restore (read-write!)
       - ${DATA_PATH:-/mnt/storage}:/mnt/:rw
+      # Optional: a folder for restic repositories (for example a ZFS dataset),
+      # kept apart from /mnt so a job backing up /mnt doesn't include them.
+      # Add a repository at /repos/<name> in Settings.
+      #- ${RESTIC_REPOS_PATH}:/repos:rw
     environment:
       # Optional: generated once and kept in ./data when empty.
       - SECRET_KEY=${SECRET_KEY:-}
@@ -25,6 +29,9 @@ services:
       # Base URL for links in notifications (also settable in Settings).
       - PUBLIC_URL=${PUBLIC_URL:-}
       - RCLONE_RC_URL=http://127.0.0.1:5572
+      # Name recorded in restic snapshots. Keep it the same across upgrades.
+      - RESTIC_HOST=${RESTIC_HOST:-rclone-gui}
+      - RESTIC_CACHE_DIR=/app/instance/restic-cache
     dns:
       - 1.1.1.1
       - 192.168.10.1

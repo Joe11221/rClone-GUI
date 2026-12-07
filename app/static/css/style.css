@@ -1953,6 +1953,7 @@ code.jf-dest-placeholder {
 }
 .status-ok { color: var(--app-ok); }
 .status-fail { color: var(--app-fail); }
+.status-warn { color: var(--app-warn); }
 
 .side-list li {
     display: flex;
@@ -2058,4 +2059,86 @@ code.jf-dest-placeholder {
     border-color: var(--app-accent);
     color: var(--app-accent-contrast);
     font-weight: 600;
+}
+
+/* Job form: rclone or restic. The parts of the other engine sit in a
+   disabled, hidden fieldset, so they are neither shown nor submitted. */
+.jf-section {
+    border: 0;
+    padding: 0;
+    margin: 0;
+    min-width: 0;
+}
+
+.jf-engine-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 767.98px) {
+    .jf-engine-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+.jf-keep-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.75rem;
+}
+
+@media (max-width: 575.98px) {
+    .jf-keep-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+/* Snapshot browser: a narrow checkbox column; long paths wrap in the crumbs. */
+.snapshot-files .snapshot-check { width: 2.75rem; }
+.snapshot-crumbs { flex-wrap: wrap; word-break: break-all; }
+/* Long paths wrap instead of widening the page. */
+.min-w-0 { min-width: 0; }
+.jobs-table code, .snapshot-files td, #restore-form .form-check-label { overflow-wrap: anywhere; }
+.jobs-table td { max-width: 28rem; }
+/* A table this short never needs its own vertical scrollbar. */
+.snapshot-table-wrap { overflow-y: hidden; }
+/* The hidden header labels mustn't escape the scroll box and widen the page. */
+.snapshot-table-wrap { position: relative; }
+
+/* Narrow screens: each row of a .stack-table becomes a small stack of labelled
+   lines (like the failure rows), so paths get the full width. */
+@media (max-width: 767.98px) {
+    .stack-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+        white-space: nowrap;
+    }
+    .stack-table,
+    .stack-table tbody,
+    .stack-table tr,
+    .stack-table td {
+        display: block;
+        width: 100%;
+    }
+    .stack-table tr {
+        border-bottom: 1px solid var(--app-border);
+        padding: 0.4rem 0;
+    }
+    .stack-table td {
+        border: 0;
+        padding: 0.2rem 0.9rem;
+        text-align: left !important;
+    }
+    .stack-table td.text-nowrap { white-space: normal !important; }
+    .stack-table td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        font-size: 0.72rem;
+        font-weight: 600;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        color: var(--app-muted);
+    }
 }

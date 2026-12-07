@@ -1,0 +1,128 @@
+{# The restic part of the job form's Basics card: what to back up, where to,
+   and what to keep. Disabled and hidden while the job is an rclone job. #}
+<fieldset class="jf-section" data-engine-section="restic" {% if not is_restic %}disabled hidden{% endif %}>
+    <fieldset class="mb-3 jf-section" aria-describedby="source_paths_help{{ ' source_paths-error' if errors.get('source_paths') }}">
+        <legend class="form-label fs-6 mb-2">Folders to back up</legend>
+        <div id="source-list">
+            {% for path in f.source_paths %}
+            <div class="input-group mb-2 source-row">
+                <input type="text" class="form-control font-monospace{{ ' is-invalid' if errors.get('source_paths') }}"
+                       id="source_path_{{ loop.index }}" name="source_paths" value="{{ path }}"
+                       aria-label="Folder {{ loop.index }}" spellcheck="false" autocapitalize="off"
+                       placeholder="e.g., {{ 'C:\\Users\\me\\Documents' if is_windows else '/mnt/photos' }}">
+                <button type="button" class="btn btn-outline-secondary" data-browse-source
+                        title="Browse folders" aria-label="Browse for folder {{ loop.index }}">
+                    <i class="bi bi-folder2-open" aria-hidden="true"></i>
+                </button>
+                <button type="button" class="btn btn-outline-secondary" data-remove-source
+                        title="Remove this folder" aria-label="Remove folder {{ loop.index }}">
+                    <i class="bi bi-x-lg" aria-hidden="true"></i>
+                </button>
+            </div>
+            {% endfor %}
+        </div>
+        <button type="button" class="btn btn-sm btn-outline-secondary" id="add-source">
+            <i class="bi bi-plus-lg" aria-hidden="true"></i> Add folder
+        </button>
+        {{ field_errors('source_paths') }}
+        <div class="form-text" id="source_paths_help">
+            Folders on this machine. If a folder is missing or empty when a backup is due (say a drive or share
+            was disconnected), the backup is held instead of saving an empty snapshot.
+        </div>
+    </fieldset>
+
+    <div class="mb-3">
+        <label for="restic_excludes" class="form-label">Leave out</label>
+        <textarea class="form-control font-monospace" id="restic_excludes" name="restic_excludes" rows="3"
+                  spellcheck="false" autocapitalize="off" aria-describedby="restic_excludes_help"
+                  placeholder="One pattern per line, e.g.:&#10;*.tmp&#10;node_modules&#10;{{ 'C:\\Users\\me\\Downloads' if is_windows else '/mnt/photos/cache' }}">{{ f.restic_excludes }}</textarea>
+        <div class="form-text" id="restic_excludes_help">
+            One pattern per line, in
+            <a href="https://restic.readthedocs.io/en/stable/040_backup.html#excluding-files" target="_blank" rel="noopener">restic's exclude syntax</a>.
+            A full path leaves out that folder; a name such as <code>node_modules</code> or <code>*.tmp</code> matches anywhere.
+        </div>
+    </div>
+
+    <div class="mb-3">
+        <label for="repository_id" class="form-label">Repository</label>
+        <select class="form-select{{ ' is-invalid' if errors.get('repository_id') }}" id="repository_id" name="repository_id"
+                aria-describedby="repository_help{{ ' repository_id-error' if errors.get('repository_id') }}"
+                data-original="{{ job.repository_id if job and job.repository_id else '' }}"
+                data-original-name="{{ job.repository.name if job and job.repository else '' }}">
+            <option value="">Choose a repository</option>
+            {% for repo in repositories %}
+            <option value="{{ repo.id }}" {{ 'selected' if f.repository_id == repo.id }}{% if repo.append_only %} data-append-only="1"{% endif %}>{{ repo.name }} ({{ repo.display_location }})</option>
+            {% endfor %}
+        </select>
+        {{ field_errors('repository_id') }}
+        <div class="form-text" id="repository_help">
+            {% if repositories %}
+            Where the snapshots are kept.
+            <a href="{{ url_for('repositories.new_repository') }}">Add a repository</a> in Settings.
+            {% else %}
+            There are no repositories yet. <a href="{{ url_for('repositories.new_repository') }}">Add one in Settings</a> first.
+            {% endif %}
+        </div>
+        <div class="alert alert-warning py-2 small mt-2 mb-0" id="repo-change-warning" role="status" hidden>
+            <i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>
+            Existing snapshots stay in <span data-old-repo>{{ job.repository.name if job and job.repository else '' }}</span>.
+            Retention starts over in the new repository.
+        </div>
+    </div>
+
+    <fieldset class="mb-0 jf-section" id="keep-group">
+        <legend class="form-label fs-6 mb-2">Snapshots to keep</legend>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="keep_preset" id="keep_recommended" value="recommended"
+                   {{ 'checked' if f.keep_preset == 'recommended' }}>
+            <label class="form-check-label" for="keep_recommended">
+                Keep the last 7 daily, 4 weekly and 12 monthly snapshots
+            </label>
+        </div>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="keep_preset" id="keep_all" value="all"
+                   {{ 'checked' if f.keep_preset == 'all' }}>
+            <label class="form-check-label" for="keep_all">
+                Keep every snapshot <span class="text-muted small">(the repository only grows)</span>
+            </label>
+        </div>
+        <div class="form-check">
+            <input class="form-check-input" type="radio" name="keep_preset" id="keep_custom" value="custom"
+                   {{ 'checked' if f.keep_preset == 'custom' }}>
+            <label class="form-check-label" for="keep_custom">Choose how many</label>
+        </div>
+        <div class="jf-keep-grid mt-2" id="keep-custom" {% if f.keep_preset != 'custom' %}hidden{% endif %}>
+            {% for name, label in retention_labels.items() %}
+            <div>
+                <label for="{{ name }}" class="form-label small mb-1">{{ label|capitalize }}</label>
+                <input type="number" class="form-control form-control-sm" id="{{ name }}" name="{{ name }}"
+                       value="{{ f[name] }}" min="0" max="100000">
+            </div>
+            {% endfor %}
+        </div>
+        {{ field_errors('retention') }}
+        <div class="form-text">
+            After each backup, older snapshots of this job beyond these counts are removed. Snapshots made by
+            other jobs or other tools are never touched.
+        </div>
+        {% set chosen = repositories|selectattr('id', 'equalto', f.repository_id)|first %}
+        <div class="alert alert-info py-2 small mt-2 mb-0" id="append-only-note" role="status"
+             {% if not (chosen and chosen.append_only) %}hidden{% endif %}>
+            <i class="bi bi-info-circle me-1" aria-hidden="true"></i>
+            This repository's server refuses deletes, so the app won't remove old snapshots; do it on the server.
+        </div>
+    </fieldset>
+
+    <template id="source-row-template">
+        <div class="input-group mb-2 source-row">
+            <input type="text" class="form-control font-monospace" name="source_paths" value=""
+                   spellcheck="false" autocapitalize="off">
+            <button type="button" class="btn btn-outline-secondary" data-browse-source title="Browse folders">
+                <i class="bi bi-folder2-open" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="btn btn-outline-secondary" data-remove-source title="Remove this folder">
+                <i class="bi bi-x-lg" aria-hidden="true"></i>
+            </button>
+        </div>
+    </template>
+</fieldset>

@@ -27,7 +27,7 @@
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
             <h1 class="h4 mb-0"><i class="bi bi-journal-text"></i> Run #{{ run.id }}</h1>
             <div class="d-flex gap-2">
-                {% if run.status in ['failed', 'interrupted'] and run.job and not run.guard and not run.is_dry_run %}
+                {% if run.can_resume %}
                 <form method="post" action="{{ url_for('ops.resume_run', run_id=run.id) }}">
                     <button type="submit" class="btn btn-outline-secondary">
                         <i class="bi bi-arrow-clockwise"></i> Resume
@@ -35,13 +35,15 @@
                 </form>
                 {% endif %}
                 {% if run.guard and run.status in ['held', 'failed'] and run.job %}
+                {% if not run.is_restic %}
                 <form method="post" action="{{ url_for('jobs.dry_run_job', job_id=run.job_id) }}">
                     <button type="submit" class="btn btn-outline-secondary">
                         <i class="bi bi-eye"></i> Preview this sync
                     </button>
                 </form>
+                {% endif %}
                 <form method="post" action="{{ url_for('ops.start_job', job_id=run.job_id) }}"
-                      data-confirm="This run will skip the safety checks and may delete files at the destination. Continue?" data-confirm-label="Run anyway">
+                      data-confirm="{{ 'This backup will skip the safety checks and may save a snapshot of a missing or empty folder. Continue?' if run.is_restic else 'This run will skip the safety checks and may delete files at the destination. Continue?' }}" data-confirm-label="Run anyway">
                     <input type="hidden" name="override" value="1">
                     <button type="submit" class="btn btn-outline-secondary">
                         <i class="bi bi-shield-slash"></i> Run anyway
@@ -80,7 +82,14 @@
                 {% if run.error_message %}
                 <p class="mb-2 text-break">{{ run.error_message }}</p>
                 {% endif %}
-                {% if run.is_dry_run and run.status != 'running' %}
+                {% if run.is_restic and run.is_dry_run and run.status == 'completed' %}
+                <p class="mb-2">
+                    Dry run. Nothing was saved. It would add {{ run.bytes_transferred|fmt_bytes }} to the repository,
+                    from {{ "{:,}".format(run.files_transferred or 0) }} new or changed file{{ '' if run.files_transferred == 1 else 's' }}.
+                </p>
+                {% elif run.is_restic and run.is_dry_run and run.status != 'running' %}
+                <p class="mb-2">Dry run. Nothing was saved.</p>
+                {% elif run.is_dry_run and run.status != 'running' %}
                 {% set verb = 'move' if run.job and run.job.sync_type == 'move' else 'copy' %}
                 <p class="mb-2">
                     Dry run. Nothing was changed. It would {{ verb }} {{ "{:,}".format(run.files_transferred or 0) }} file{{ '' if run.files_transferred == 1 else 's' }} ({{ run.bytes_transferred|fmt_bytes }})
@@ -93,6 +102,17 @@
                 <p class="mb-2">The deletion preview counted {{ "{:,}".format(run.would_delete) }} file{{ '' if run.would_delete == 1 else 's' }} to delete.</p>
                 {% endif %}
                 <div class="row text-center mt-3 g-2">
+                    {% if run.is_restic %}
+                    {% set finished_dry = run.is_dry_run and run.status == 'completed' %}
+                    <div class="col-4">
+                        <div class="h5 mb-0">{{ run.bytes_transferred|fmt_bytes if (finished_dry or not run.is_dry_run) else '--' }}</div>
+                        <div class="small text-muted">{{ 'Would add' if run.is_dry_run else 'Added to repository' }}</div>
+                    </div>
+                    <div class="col-4">
+                        <div class="h5 mb-0">{{ "{:,}".format(run.files_transferred or 0) }}</div>
+                        <div class="small text-muted">New or changed files<span class="d-block">of {{ "{:,}".format(run.checks or 0) }}</span></div>
+                    </div>
+                    {% else %}
                     <div class="col-4">
                         <div class="h5 mb-0">{{ run.bytes_transferred|fmt_bytes }}</div>
                         <div class="small text-muted">Transferred</div>
@@ -101,6 +121,7 @@
                         <div class="h5 mb-0">{{ run.files_transferred or 0 }}</div>
                         <div class="small text-muted">Files</div>
                     </div>
+                    {% endif %}
                     <div class="col-4">
                         <div class="h5 mb-0">{{ run.errors or 0 }}</div>
                         <div class="small text-muted">Errors</div>
@@ -139,10 +160,36 @@
                     <dt class="col-sm-4 text-muted fw-normal">Job</dt>
                     <dd class="col-sm-8 text-break">{{ job_name }}</dd>
                     <dt class="col-sm-4 text-muted fw-normal">Triggered by</dt>
-                    <dd class="col-sm-8"><span class="badge bg-secondary">{{ 'Dry run' if run.is_dry_run else run.triggered_by }}</span></dd>
+                    <dd class="col-sm-8"><span class="badge bg-secondary">{{ run.trigger_label }}</span></dd>
                     {% if run.retry_of_run_id %}
                     <dt class="col-sm-4 text-muted fw-normal">Retry of</dt>
                     <dd class="col-sm-8"><a href="{{ url_for('history.detail', run_id=run.retry_of_run_id) }}">Run #{{ run.retry_of_run_id }}</a></dd>
+                    {% endif %}
+                    {% if run.is_restic and not run.is_dry_run and run.status == 'completed' %}
+                    <dt class="col-sm-4 text-muted fw-normal">Snapshot</dt>
+                    <dd class="col-sm-8">
+                        {% if run.snapshot_id %}
+                        {% if snapshot_kept %}
+                        <a href="{{ url_for('snapshots.browse', repo_id=run.job.repository_id, snapshot_id=run.snapshot_id, job=run.job_id) }}"><code title="{{ run.snapshot_id }}">{{ run.snapshot_id[:8] }}</code></a> · browse and restore
+                        {% elif snapshot_kept is sameas false %}
+                        <code title="{{ run.snapshot_id }}">{{ run.snapshot_id[:8] }}</code>
+                        <span class="text-body-secondary">Removed by retention: it's no longer in the repository.</span>
+                        {% else %}
+                        <code title="{{ run.snapshot_id }}">{{ run.snapshot_id[:8] }}</code>
+                        {% endif %}
+                        {% else %}No new snapshot (nothing had changed){% endif %}
+                    </dd>
+                    {% elif run.is_restic and not run.is_dry_run and run.status != 'running' %}
+                    <dt class="col-sm-4 text-muted fw-normal">Snapshot</dt>
+                    <dd class="col-sm-8">No snapshot</dd>
+                    {% endif %}
+                    {% if forget %}
+                    <dt class="col-sm-4 text-muted fw-normal">Old snapshots</dt>
+                    <dd class="col-sm-8">
+                        {% if forget.level == 'warning' %}<i class="bi bi-exclamation-triangle text-warning" aria-hidden="true"></i>{% endif %}
+                        {{ forget.text }}
+                        {% if run.job and run.job.repository %}· <a href="{{ url_for('repositories.detail', repo_id=run.job.repository.id) }}#maintenance">Repository maintenance</a>{% endif %}
+                    </dd>
                     {% endif %}
                     {% if run.rclone_jobid %}
                     <dt class="col-sm-4 text-muted fw-normal">rclone job ID</dt>
@@ -160,7 +207,25 @@
         </section>
 
         {% set snapshot = run.get_config_snapshot() %}
-        {% if snapshot %}
+        {% if snapshot and snapshot.engine == 'restic' %}
+        <details class="card mb-3">
+            <summary class="card-header">Settings used for this run</summary>
+            <div class="card-body">
+                <dl class="row mb-2">
+                    <dt class="col-sm-4 text-muted fw-normal">Folders</dt>
+                    <dd class="col-sm-8 text-break">{% for path in snapshot.paths %}<code class="d-block">{{ path }}</code>{% endfor %}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Repository</dt>
+                    <dd class="col-sm-8 text-break">{{ snapshot.repository.name }}</dd>
+                    {% if snapshot.limit_upload_kib %}
+                    <dt class="col-sm-4 text-muted fw-normal">Upload limit</dt>
+                    <dd class="col-sm-8">{{ snapshot.limit_upload_kib }} KiB/s</dd>
+                    {% endif %}
+                </dl>
+                <p class="small text-muted mb-1">Command (the repository and its password are passed privately, not on the command line):</p>
+                <pre class="mb-0 small text-break" style="white-space: pre-wrap">{{ snapshot.argv|join(' ') }}</pre>
+            </div>
+        </details>
+        {% elif snapshot %}
         <details class="card mb-3">
             <summary class="card-header">Settings used for this run</summary>
             <div class="card-body">
@@ -177,7 +242,21 @@
         </details>
         {% endif %}
 
-        {% if run.job %}
+        {% if run.job and run.job.is_restic %}
+        <details class="card">
+            <summary class="card-header">Current job settings (may differ from this run)</summary>
+            <div class="card-body">
+                <dl class="row mb-0">
+                    <dt class="col-sm-4 text-muted fw-normal">Folders</dt>
+                    <dd class="col-sm-8 text-break">{% for path in run.job.get_source_paths() %}<code class="d-block">{{ path }}</code>{% endfor %}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Repository</dt>
+                    <dd class="col-sm-8 text-break">{{ run.job.target_label }}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Bandwidth limits</dt>
+                    <dd class="col-sm-8">{% if run.job.bandwidth_rules %}{{ run.job.bandwidth_rules | length }} rule(s){% else %}None{% endif %}</dd>
+                </dl>
+            </div>
+        </details>
+        {% elif run.job %}
         <details class="card">
             <summary class="card-header">Current job settings (may differ from this run)</summary>
             <div class="card-body">

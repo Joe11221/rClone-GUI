@@ -28,6 +28,7 @@ WATCH_INTERVAL_SECONDS = 5
 def make_config(user_settings, rclone, port):
     """Build the app config for this launch."""
     db_path = (paths.data_dir() / "rclone_gui.db").as_posix()
+    restic = paths.restic_binary()
 
     class DesktopConfig(Config):
         SECRET_KEY = user_settings["secret_key"]
@@ -36,6 +37,13 @@ def make_config(user_settings, rclone, port):
         RCLONE_RC_USER = rclone.user
         RCLONE_RC_PASS = rclone.password
         RCLONE_BINARY = str(rclone.binary)
+        RESTIC_BINARY = str(restic) if restic else "restic"
+        RESTIC_CACHE_DIR = str(paths.data_dir() / "restic-cache")
+        # Snapshots record the PC's name, which also picks each backup's parent.
+        RESTIC_HOST = socket.gethostname()
+        # Apart from the database, so a copy of the database alone can't
+        # reveal repository passwords.
+        RESTIC_KEY_FILE = str(paths.data_dir() / "restic.key")
         TIMEZONE = user_settings.get("timezone") or settings.system_timezone()
         ALLOWED_HOSTS = [f"127.0.0.1:{port}", f"localhost:{port}"]
         # A PC that was off for days should still run its backup when it's back.
@@ -78,8 +86,10 @@ def create_control_blueprint(token, stop_event):
 
     @control.route("/status")
     def status():
+        runner = current_app.config["JOB_RUNNER"]
+        restic = runner.restic.active if runner.restic is not None else {}
         return jsonify(
-            active_runs=len(current_app.config["JOB_RUNNER"]._active_runs),
+            active_runs=len(runner._active_runs) + len(restic),
             paused=current_app.config["SCHEDULER_SERVICE"].paused,
         )
 
@@ -106,7 +116,7 @@ def _watch(app, rclone, stop_event):
     """Keep the machine awake during transfers and rclone itself alive."""
     runner = app.config["JOB_RUNNER"]
     while not stop_event.wait(WATCH_INTERVAL_SECONDS):
-        win32.keep_system_awake(bool(runner._active_runs))
+        win32.keep_system_awake(runner.busy())
         if rclone.process.poll() is None:
             continue
         logger.warning(
@@ -114,10 +124,11 @@ def _watch(app, rclone, stop_event):
         )
         try:
             rclone.start()
-            # The old jobs died with the process. This resumes or fails them.
+            # The old rclone jobs died with the process. This resumes or fails
+            # them. restic backups are separate processes and keep running.
             with app.app_context():
                 runner._active_runs.clear()
-                runner.restore_active_runs()
+                runner.restore_active_runs(engine="rclone")
         except Exception:
             logger.exception("Failed to restart rclone")
 

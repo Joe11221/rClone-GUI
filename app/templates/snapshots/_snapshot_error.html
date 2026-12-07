@@ -1,0 +1,9 @@
+{# A SnapshotError (`error`) for `repo`, with what to do about it. #}
+<div class="alert {{ 'alert-warning' if error.busy else 'alert-danger' }}" role="alert">
+    {{ error }}
+    {% if error.bad_password %}
+    <a href="{{ url_for('repositories.detail', repo_id=repo.id) }}#change-password" class="ms-1">Change the saved password</a>
+    {% elif not error.busy and not error.missing %}
+    <a href="{{ url_for('repositories.detail', repo_id=repo.id) }}" class="ms-1">Check the repository</a>
+    {% endif %}
+</div>

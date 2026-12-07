@@ -11,7 +11,7 @@
 
 {% if jobs %}
 <div class="table-responsive">
-    <table class="table table-hover align-middle">
+    <table class="table table-hover align-middle jobs-table">
         <thead>
             <tr>
                 <th>Name</th>
@@ -27,10 +27,27 @@
             {% for job in jobs %}
             <tr>
                 <td><strong>{{ job.name }}</strong></td>
-                <td><span class="badge bg-secondary font-monospace">{{ job.sync_type }}</span></td>
+                <td><span class="badge bg-secondary font-monospace">{{ job.type_label }}</span></td>
+                {% if job.is_restic %}
+                <td>{% for path in job.get_source_paths() %}<code class="d-block">{{ path }}</code>{% endfor %}</td>
+                <td>
+                    {% if job.repository %}
+                    <a href="{{ url_for('repositories.detail', repo_id=job.repository.id) }}"><i class="bi bi-safe" aria-hidden="true"></i> {{ job.repository.name }}</a>
+                    {% else %}<span class="text-muted">No repository</span>{% endif %}
+                    {% set forget = forgets.get(job.id) %}
+                    {% if forget %}
+                    <div class="small {{ 'text-warning-emphasis' if forget.level == 'warning' else 'text-body-secondary' }}">
+                        {% if forget.level == 'warning' %}<i class="bi bi-exclamation-triangle" aria-hidden="true"></i>{% endif %}
+                        {% if forget.level != 'warning' %}Old snapshots: {% endif %}{{ forget.text }}
+                    </div>
+                    {% endif %}
+                </td>
+                <td><span class="text-muted">--</span></td>
+                {% else %}
                 <td><code>{{ job.source }}</code></td>
                 <td><code>{{ job.destination }}</code></td>
                 <td>{{ job.transfers }} / {{ job.checkers }}</td>
+                {% endif %}
                 <td>
                     {% if job.schedule %}
                         {% if job.schedule.enabled %}
@@ -57,10 +74,26 @@
                                 <i class="bi bi-eye" aria-hidden="true"></i>
                             </button>
                         </form>
+                        {% if job.is_restic %}
+                        <a href="{{ url_for('snapshots.job_snapshots', job_id=job.id) }}" class="btn btn-sm btn-outline-secondary"
+                           title="Snapshots: browse and restore" aria-label="Snapshots of {{ job.name }}">
+                            <i class="bi bi-camera" aria-hidden="true"></i>
+                        </a>
+                        {% endif %}
                         <a href="{{ url_for('jobs.edit_job', job_id=job.id) }}" class="btn btn-sm btn-outline-secondary" title="Edit"
                            aria-label="Edit {{ job.name }}">
                             <i class="bi bi-pencil" aria-hidden="true"></i>
                         </a>
+                        {% if job.is_restic %}
+                        <button type="button" class="btn btn-sm btn-outline-danger" title="Delete"
+                                aria-label="Delete {{ job.name }}" data-bs-toggle="modal" data-bs-target="#deleteResticJobModal"
+                                data-delete-url="{{ url_for('jobs.delete_job', job_id=job.id) }}"
+                                data-job-name="{{ job.name }}"
+                                data-repo-name="{{ job.repository.name if job.repository else '' }}"
+                                data-refusal="{{ refusals.get(job.id, '') }}">
+                            <i class="bi bi-trash" aria-hidden="true"></i>
+                        </button>
+                        {% else %}
                         <form action="{{ url_for('jobs.delete_job', job_id=job.id) }}" method="post" class="d-inline"
                               data-confirm="Delete job '{{ job.name }}'? Its schedule and run history are removed. Files at the source and destination are not touched."
                               data-confirm-label="Delete job">
@@ -69,12 +102,45 @@
                                 <i class="bi bi-trash" aria-hidden="true"></i>
                             </button>
                         </form>
+                        {% endif %}
                     </div>
                 </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
+</div>
+
+<div class="modal fade" id="deleteResticJobModal" tabindex="-1" aria-labelledby="delete-job-title">
+    <div class="modal-dialog">
+        <form class="modal-content" method="post" id="delete-restic-job-form">
+            <div class="modal-header">
+                <h2 class="modal-title h5" id="delete-job-title">Delete job?</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <p id="delete-job-text"></p>
+                <p class="mb-3" id="delete-job-kept"></p>
+                <div class="form-check">
+                    <input class="form-check-input" type="checkbox" name="delete_snapshots" value="1" id="delete-snapshots"
+                           aria-describedby="delete-snapshots-help">
+                    <label class="form-check-label" for="delete-snapshots">Also delete this job's snapshots from the repository</label>
+                    <div class="form-text" id="delete-snapshots-help">Off by default. The next prune frees the space they use.</div>
+                </div>
+                <div class="alert alert-warning mt-3 mb-0" id="delete-snapshots-confirm" hidden>
+                    <p class="mb-2" id="delete-snapshots-warning"></p>
+                    <div class="form-check">
+                        <input class="form-check-input" type="checkbox" name="confirm_delete_snapshots" value="1" id="confirm-delete-snapshots">
+                        <label class="form-check-label" for="confirm-delete-snapshots">Yes, delete the snapshots permanently</label>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="submit" class="btn btn-danger" id="delete-job-submit">Delete job</button>
+            </div>
+        </form>
+    </div>
 </div>
 {% else %}
 <div class="text-center py-5">
@@ -85,4 +151,8 @@
     </a>
 </div>
 {% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/jobdelete.js') }}"></script>
 {% endblock %}

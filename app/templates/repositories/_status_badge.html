@@ -1,0 +1,9 @@
+{# A repository's status as a badge. Needs `repo`. #}
+{% set style = {
+    'ok': ('bg-success', 'bi-check-lg', 'OK'),
+    'check_failed': ('bg-danger', 'bi-x-lg', 'Check failed'),
+    'unreachable': ('bg-danger', 'bi-plug', 'Unreachable'),
+    'bad_password': ('bg-danger', 'bi-key', 'Wrong password'),
+}.get(repo.status, ('bg-secondary', 'bi-question-lg', 'Unknown')) %}
+<span class="badge {{ style[0] }}"{% if repo.status_detail %} title="{{ repo.status_detail }}"{% endif %}>
+    <i class="bi {{ style[1] }}" aria-hidden="true"></i> {{ style[2] }}</span>

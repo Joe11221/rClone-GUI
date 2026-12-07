@@ -93,7 +93,8 @@ function connectSSE() {
             lastData = data;
 
             // Update running badge (only counts our app's runs)
-            updateRunningBadge(data.active_count || 0);
+            // Restores run on the Running page too, so the badge counts them.
+            updateRunningBadge((data.active_count || 0) + (data.restore_count || 0));
 
             // Dispatch custom event for page-specific handlers
             window.dispatchEvent(new CustomEvent('rclone-stats', { detail: data }));

@@ -82,6 +82,23 @@ def _ensure_columns():
         "ALTER TABLE run_history ADD COLUMN phase VARCHAR(10)",
         "ALTER TABLE run_history ADD COLUMN would_delete INTEGER",
         "ALTER TABLE run_history ADD COLUMN would_delete_paths TEXT",
+        # restic backup jobs
+        "ALTER TABLE job ADD COLUMN engine VARCHAR(10) DEFAULT 'rclone'",
+        "ALTER TABLE job ADD COLUMN repository_id INTEGER",
+        "ALTER TABLE job ADD COLUMN source_paths TEXT",
+        "ALTER TABLE job ADD COLUMN snapshot_tag VARCHAR(40)",
+        "ALTER TABLE job ADD COLUMN keep_last INTEGER",
+        "ALTER TABLE job ADD COLUMN keep_hourly INTEGER",
+        "ALTER TABLE job ADD COLUMN keep_daily INTEGER",
+        "ALTER TABLE job ADD COLUMN keep_weekly INTEGER",
+        "ALTER TABLE job ADD COLUMN keep_monthly INTEGER",
+        "ALTER TABLE job ADD COLUMN keep_yearly INTEGER",
+        "ALTER TABLE job ADD COLUMN restic_flags TEXT",
+        "ALTER TABLE job ADD COLUMN restic_options TEXT",
+        "ALTER TABLE run_history ADD COLUMN engine VARCHAR(10) DEFAULT 'rclone'",
+        "ALTER TABLE run_history ADD COLUMN snapshot_id VARCHAR(64)",
+        "ALTER TABLE job ADD COLUMN health_cause VARCHAR(20)",
+        "ALTER TABLE restore ADD COLUMN job_name VARCHAR(200)",
     ]
     for sql in migrations:
         try:
@@ -112,6 +129,11 @@ def create_app(config_class=Config):
     )
     app.config["RCLONE_CLIENT"] = rclone
 
+    # restic runs as a child process per command; this builds and starts them
+    from app.services.restic_client import ResticClient
+
+    app.config["RESTIC_CLIENT"] = ResticClient.from_config(app.config, app.instance_path)
+
     # Bandwidth rules are applied through rclone's one shared limiter
     bandwidth = BandwidthController(rclone, tz)
     app.config["BANDWIDTH"] = bandwidth
@@ -123,6 +145,29 @@ def create_app(config_class=Config):
     # Initialize job runner
     job_runner = JobRunner(rclone, bandwidth=bandwidth, events=events)
     app.config["JOB_RUNNER"] = job_runner
+
+    # restic backups: their own run tracking, and a per-repository gate so
+    # maintenance never overlaps a backup
+    from app.services.repo_gate import RepoGate
+    from app.services.restic_runner import ResticRunner
+
+    from app.services.maintenance import TICK_MINUTES, Maintenance
+
+    app.config["REPO_GATE"] = RepoGate()
+    job_runner.restic = ResticRunner(app, job_runner, app.config["REPO_GATE"])
+    # forget after backups, and prune/check on their intervals
+    maintenance = Maintenance(app, app.config["REPO_GATE"])
+    app.config["MAINTENANCE"] = maintenance
+    job_runner.maintenance = maintenance
+    # snapshot lists, folder listings and downloads; restores from snapshots
+    from app.services.restores import RestoreRunner
+    from app.services.snapshots import Snapshots
+
+    app.config["SNAPSHOTS"] = Snapshots(app, app.config["REPO_GATE"])
+    job_runner.snapshots = app.config["SNAPSHOTS"]
+    restores = RestoreRunner(app, app.config["REPO_GATE"])
+    app.config["RESTORES"] = restores
+    job_runner.restores = restores
 
     # Initialize scheduler
     scheduler_service = SchedulerService(
@@ -153,6 +198,10 @@ def create_app(config_class=Config):
             evaluate_and_record(app, app.config["EVENTS"])
 
     monitor.add_job(_check_runs, "interval", seconds=10)
+    # Queues due prune/check tasks; they run in their own greenlets.
+    monitor.add_job(
+        maintenance.tick, "interval", minutes=TICK_MINUTES, max_instances=1, coalesce=True
+    )
     monitor.add_job(
         _check_health, "interval", seconds=60, max_instances=1, coalesce=True
     )
@@ -179,10 +228,12 @@ def create_app(config_class=Config):
     from app.routes.history import history_bp
     from app.routes.jobs import jobs_bp
     from app.routes.operations import ops_bp
+    from app.routes.repositories import repositories_bp
     from app.routes.run_errors import run_errors_bp
     from app.routes.schedules import schedules_bp
     from app.routes.settings import settings_bp
     from app.routes.sse import sse_bp
+    from app.routes.snapshots import snapshots_bp
 
     app.register_blueprint(jobs_bp, url_prefix="/jobs")
     app.register_blueprint(ops_bp, url_prefix="/ops")
@@ -192,6 +243,8 @@ def create_app(config_class=Config):
     app.register_blueprint(sse_bp)
     app.register_blueprint(health_bp)
     app.register_blueprint(settings_bp, url_prefix="/settings")
+    app.register_blueprint(repositories_bp, url_prefix="/settings/repositories")
+    app.register_blueprint(snapshots_bp)
 
     @app.context_processor
     def _inject_desktop_mode():
@@ -328,7 +381,7 @@ def create_app(config_class=Config):
         )
         job_by_id = {j.id: j for j in jobs}
         on_demand = [
-            {"entry": r["entry"], "sync_type": job_by_id[r["entry"].job_id].sync_type}
+            {"entry": r["entry"], "sync_type": job_by_id[r["entry"].job_id].type_label}
             for r in rows
             if r["entry"].state == "manual"
         ]
@@ -342,6 +395,7 @@ def create_app(config_class=Config):
             recent_runs=recent_runs,
             rclone_connected=rclone_connected,
             rclone_version=_rclone_version() if rclone_connected else None,
+            restic=app.config["RESTIC_CLIENT"].status(),
             transferred_24h=int(transferred_24h or 0),
             week_ok=week_ok,
             week_total=week_total,
@@ -363,6 +417,11 @@ def create_app(config_class=Config):
         db.create_all()
         _ensure_columns()
         migrate_legacy_limits()
+        # Tasks and restores cut off by a stop leave restic's locks behind.
+        stale = {repo.id: repo for repo in maintenance.recover()}
+        stale.update((repo.id, repo) for repo in restores.recover())
+        for repo in stale.values():
+            job_runner.restic.unlock(repo, reason="restart")
         job_runner.restore_active_runs()
         bandwidth.reconcile()
         if app.config["BACKGROUND_TASKS_ENABLED"]:

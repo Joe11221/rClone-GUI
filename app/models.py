@@ -37,10 +37,41 @@ class Job(db.Model):
     max_age_hours = db.Column(db.Integer, nullable=True)
     health_state = db.Column(db.String(20), nullable=True)
     health_changed_at = db.Column(db.DateTime, nullable=True)
+    # What the stored health_state came from, when it isn't the job's own
+    # runs: "repo_check" or "maintenance" (restic only).
+    health_cause = db.Column(db.String(20), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(
         db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
+
+    # rclone (sync/copy/move through the RC API) | restic (a backup into a
+    # repository). Fixed once the job exists. For restic jobs ``source`` holds
+    # the first folder and ``destination`` is empty; the rclone-only columns
+    # above are ignored.
+    engine = db.Column(db.String(10), default="rclone")
+    repository_id = db.Column(
+        db.Integer, db.ForeignKey("repository.id"), nullable=True, index=True
+    )
+    # JSON list of the folders to back up (authoritative for restic).
+    source_paths = db.Column(db.Text, nullable=True)
+    # Random and stable, set when the job is created. Every snapshot gets it,
+    # and retention only ever touches snapshots with this tag.
+    snapshot_tag = db.Column(db.String(40), nullable=True)
+    # Retention: None means "no rule of this kind". All None keeps everything.
+    keep_last = db.Column(db.Integer, nullable=True)
+    keep_hourly = db.Column(db.Integer, nullable=True)
+    keep_daily = db.Column(db.Integer, nullable=True)
+    keep_weekly = db.Column(db.Integer, nullable=True)
+    keep_monthly = db.Column(db.Integer, nullable=True)
+    keep_yearly = db.Column(db.Integer, nullable=True)
+    # JSON list of extra ``restic backup`` arguments, one flag per entry.
+    restic_flags = db.Column(db.Text, nullable=True)
+    # JSON object of the backup checkboxes: exclude_caches, one_file_system,
+    # skip_if_unchanged.
+    restic_options = db.Column(db.Text, nullable=True)
+
+    repository = db.relationship("Repository", backref="jobs")
 
     schedule = db.relationship(
         "Schedule", backref="job", uselist=False, cascade="all,delete-orphan"
@@ -60,6 +91,75 @@ class Job(db.Model):
 
     def get_extra_flags(self):
         return json.loads(self.extra_flags)
+
+    @property
+    def is_restic(self):
+        return self.engine == "restic"
+
+    @property
+    def type_label(self):
+        """What the job does, in one word: sync, copy, move or backup."""
+        return "backup" if self.is_restic else self.sync_type
+
+    def get_source_paths(self):
+        try:
+            paths = json.loads(self.source_paths or "[]")
+        except ValueError:
+            paths = []
+        if not paths and self.source and self.is_restic:
+            paths = [self.source]
+        return [p for p in paths if isinstance(p, str) and p]
+
+    def get_restic_flags(self):
+        try:
+            flags = json.loads(self.restic_flags or "[]")
+        except ValueError:
+            return []
+        return [str(f) for f in flags] if isinstance(flags, list) else []
+
+    RESTIC_OPTION_DEFAULTS = {
+        "exclude_caches": True,
+        "one_file_system": False,
+        "skip_if_unchanged": False,
+    }
+
+    def get_restic_options(self):
+        try:
+            saved = json.loads(self.restic_options or "{}")
+        except ValueError:
+            saved = {}
+        if not isinstance(saved, dict):
+            saved = {}
+        return {
+            key: bool(saved.get(key, default))
+            for key, default in self.RESTIC_OPTION_DEFAULTS.items()
+        }
+
+    RETENTION_FIELDS = (
+        "keep_last", "keep_hourly", "keep_daily",
+        "keep_weekly", "keep_monthly", "keep_yearly",
+    )
+
+    def get_retention(self):
+        """The keep-* rules that are set, e.g. {"keep_daily": 7}."""
+        return {
+            name: getattr(self, name)
+            for name in self.RETENTION_FIELDS
+            if getattr(self, name) is not None
+        }
+
+    @property
+    def target_label(self):
+        """Where the job writes: the repository name for restic jobs."""
+        if self.is_restic:
+            return self.repository.name if self.repository else "(no repository)"
+        return self.destination
+
+    @property
+    def source_label(self):
+        if self.is_restic:
+            return ", ".join(self.get_source_paths())
+        return self.source
 
     def to_rclone_config(self, dry_run=False):
         config = {
@@ -183,11 +283,17 @@ class RunHistory(db.Model):
     # even after the job is edited.
     config_snapshot = db.Column(db.Text, nullable=True)
     # Safety check that stopped the run: source_empty | source_unreachable |
-    # delete_preview | preview_failed | delete_limit.
+    # delete_preview | preview_failed | delete_limit | source_contains_repo.
     guard = db.Column(db.String(30), nullable=True)
     # "preview" while the dry run that counts deletions is still going (the run
     # stays ``running``; rclone_jobid/stats_group then belong to that dry run).
+    # "waiting" while a restic backup waits for maintenance on its repository.
     phase = db.Column(db.String(10), nullable=True)
+    # rclone | restic, copied from the job when the run starts.
+    engine = db.Column(db.String(10), default="rclone")
+    # The snapshot a restic backup made (None for a dry run, or when
+    # --skip-if-unchanged found nothing new).
+    snapshot_id = db.Column(db.String(64), nullable=True)
     # Files a sync would delete, from the preview or from a dry run.
     would_delete = db.Column(db.Integer, nullable=True)
     # JSON list of up to 50 of those paths (rclone only reports the latest ~100).
@@ -210,6 +316,46 @@ class RunHistory(db.Model):
     @property
     def is_dry_run(self):
         return self.triggered_by == "dry_run"
+
+    @property
+    def is_restic(self):
+        return self.engine == "restic"
+
+    TRIGGER_LABELS = {
+        "manual": "Manual",
+        "schedule": "Schedule",
+        "manual_override": "Run anyway",
+        "startup_resume": "Resumed after restart",
+        "auto_retry": "Automatic retry",
+        "manual_resume": "Resumed",
+        "dry_run": "Dry run",
+    }
+
+    @property
+    def trigger_label(self):
+        trigger = self.triggered_by or ""
+        return self.TRIGGER_LABELS.get(trigger, trigger.replace("_", " ").capitalize())
+
+    @property
+    def can_resume(self):
+        """Whether Resume is worth offering for this run.
+
+        Not once a retry of it exists, and not for a restic backup that
+        failed on a wrong password or a missing repository, unless the
+        repository has since opened again (its status is ok).
+        """
+        if self.status not in ("failed", "interrupted") or self.is_dry_run:
+            return False
+        if self.guard or self.job is None:
+            return False
+        if RunHistory.query.filter_by(retry_of_run_id=self.id).first() is not None:
+            return False
+        if self.is_restic:
+            code = (self.get_config_snapshot() or {}).get("exit_code")
+            if code in (10, 12):
+                repo = self.job.repository
+                return repo is not None and repo.status == "ok"
+        return True
 
     retry_of = db.relationship(
         "RunHistory", remote_side="RunHistory.id", uselist=False
@@ -272,3 +418,180 @@ class AppSetting(db.Model):
     updated_at = db.Column(
         db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
+
+
+class Repository(db.Model):
+    """A restic repository that backup jobs write to.
+
+    The password and any backend credentials are encrypted at rest (see
+    ``app.services.secrets_store``) and decrypted only to build a restic
+    child's environment, or when the user asks to see the password.
+    """
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(100), nullable=False, unique=True)
+    # local | rest | rclone | custom
+    kind = db.Column(db.String(10), nullable=False, default="local")
+    # The restic repository string, e.g. "/mnt/zfs/restic",
+    # "rest:http://pi:8000/home/" or "rclone:b2:bucket/restic".
+    location = db.Column(db.String(1000), nullable=False)
+    password_enc = db.Column(db.Text, nullable=False)
+    # Encrypted JSON object of extra environment variables (REST server
+    # login, S3 keys).
+    env_enc = db.Column(db.Text, nullable=True)
+    # The server refuses deletes, so forget and prune can't run from here.
+    append_only = db.Column(db.Boolean, default=False)
+    prune_every_days = db.Column(db.Integer, default=30)
+    prune_max_unused = db.Column(db.String(20), default="10%")
+    check_every_days = db.Column(db.Integer, default=7)
+    check_read_data_every_days = db.Column(db.Integer, default=30)
+    last_prune_at = db.Column(db.DateTime, nullable=True)
+    last_check_at = db.Column(db.DateTime, nullable=True)
+    last_read_data_at = db.Column(db.DateTime, nullable=True)
+    # Which twelfth of the data the next read-data check reads (1-12).
+    read_data_cursor = db.Column(db.Integer, default=1)
+    # ok | check_failed | unreachable | bad_password | unknown
+    status = db.Column(db.String(20), default="unknown")
+    status_detail = db.Column(db.Text, nullable=True)
+    # From "restic cat config"; tells a different repo at the same address apart.
+    restic_repo_id = db.Column(db.String(64), nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    updated_at = db.Column(
+        db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+    tasks = db.relationship(
+        "RepoTask",
+        backref="repository",
+        lazy="dynamic",
+        cascade="all,delete-orphan",
+        order_by="RepoTask.id.desc()",
+    )
+
+    @property
+    def display_location(self):
+        """The location as the user typed it (a REST URL without "rest:")."""
+        from app.services.repositories import display_location
+
+        return display_location(self.kind, self.location)
+
+    def set_password(self, password):
+        from app.services import secrets_store
+
+        self.password_enc = secrets_store.encrypt(password)
+
+    def get_password(self):
+        from app.services import secrets_store
+
+        return secrets_store.decrypt(self.password_enc)
+
+    def set_env(self, env):
+        from app.services import secrets_store
+
+        self.env_enc = secrets_store.encrypt_json(env) if env else None
+
+    def get_env(self):
+        from app.services import secrets_store
+
+        return secrets_store.decrypt_json(self.env_enc, default={})
+
+    def target(self):
+        """Everything restic needs to open this repo, secrets decrypted."""
+        from app.services.restic_client import RepoTarget
+
+        return RepoTarget(
+            kind=self.kind,
+            location=self.location,
+            password=self.get_password(),
+            env=self.get_env(),
+        )
+
+
+class Restore(db.Model):
+    """One restore (or restore preview) from a snapshot.
+
+    Not a RunHistory row: a restore never counts in health or dashboard
+    totals, may overlap its job's backup, and works for snapshots whose job
+    was deleted (``job_id`` is a plain id, not a foreign key).
+    """
+
+    id = db.Column(db.Integer, primary_key=True)
+    repository_id = db.Column(
+        db.Integer, db.ForeignKey("repository.id"), nullable=False, index=True
+    )
+    job_id = db.Column(db.Integer, nullable=True, index=True)
+    # The job's name when the restore started, so it outlives the job.
+    job_name = db.Column(db.String(200), nullable=True)
+    snapshot_id = db.Column(db.String(64), nullable=False)
+    # JSON: mode (new | original), parent, items, target, overwrite, windows.
+    spec_json = db.Column(db.Text, nullable=False, default="{}")
+    # A preview (restic restore --dry-run) for an original-location restore.
+    dry_run = db.Column(db.Boolean, default=False)
+    # running | completed | failed | stopped
+    status = db.Column(db.String(20), default="running")
+    started_at = db.Column(db.DateTime, default=datetime.utcnow)
+    finished_at = db.Column(db.DateTime, nullable=True)
+    files_restored = db.Column(db.Integer, default=0)
+    bytes_restored = db.Column(db.BigInteger, default=0)
+    errors = db.Column(db.Integer, default=0)
+    error_message = db.Column(db.Text, nullable=True)
+    # JSON: restic's summary counts, the preview's actions, the first errors.
+    summary_json = db.Column(db.Text, nullable=True)
+
+    repository = db.relationship(
+        "Repository",
+        backref=db.backref("restores", lazy="dynamic", cascade="all,delete-orphan"),
+    )
+
+    def get_spec(self):
+        try:
+            value = json.loads(self.spec_json or "{}")
+        except ValueError:
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+    def get_summary(self):
+        try:
+            value = json.loads(self.summary_json or "{}")
+        except ValueError:
+            value = {}
+        return value if isinstance(value, dict) else {}
+
+
+class DeletedJob(db.Model):
+    """The name a deleted restic job had, by its snapshot tag, so its
+    snapshots (kept in the repository) still say whose they were."""
+
+    id = db.Column(db.Integer, primary_key=True)
+    snapshot_tag = db.Column(db.String(40), nullable=False, unique=True)
+    name = db.Column(db.String(200), nullable=False)
+    repository_id = db.Column(db.Integer, nullable=True)
+    deleted_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+class RepoTask(db.Model):
+    """One maintenance or utility operation on a repository."""
+
+    id = db.Column(db.Integer, primary_key=True)
+    repository_id = db.Column(
+        db.Integer, db.ForeignKey("repository.id"), nullable=False, index=True
+    )
+    # init | forget | prune | check | unlock | test. A forget that deletes
+    # every snapshot of a deleted job is a "forget" with "all" in its summary.
+    kind = db.Column(db.String(10), nullable=False)
+    # running | completed | failed | skipped
+    status = db.Column(db.String(20), default="running")
+    started_at = db.Column(db.DateTime, default=datetime.utcnow)
+    finished_at = db.Column(db.DateTime, nullable=True)
+    # Set for a forget that follows a backup. Plain ids, not foreign keys, so
+    # the record outlives a deleted job.
+    job_id = db.Column(db.Integer, nullable=True)
+    run_id = db.Column(db.Integer, nullable=True)
+    summary_json = db.Column(db.Text, nullable=True)
+    error_message = db.Column(db.Text, nullable=True)
+
+    def get_summary(self):
+        try:
+            return json.loads(self.summary_json or "null")
+        except ValueError:
+            return None

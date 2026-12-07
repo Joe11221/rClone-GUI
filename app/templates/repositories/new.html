@@ -1,0 +1,99 @@
+{% extends "base.html" %}
+{% block title %}Add Repository - rClone GUI{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <h1 class="h4 mb-3"><i class="bi bi-safe" aria-hidden="true"></i> Add Repository</h1>
+
+        {% include "repositories/_restic_missing.html" %}
+
+        <form method="post" id="repo-form" autocomplete="off" data-test-url="{{ url_for('repositories.test_connection') }}">
+            <div class="card mb-3">
+                <div class="card-header"><h2 class="h6 mb-0">1. Location</h2></div>
+                <div class="card-body">
+                    <div class="mb-3">
+                        <label for="name" class="form-label">Name</label>
+                        <input type="text" class="form-control" id="name" name="name" value="{{ values.name }}"
+                               maxlength="100" required placeholder="e.g., ZFS backups">
+                    </div>
+                    {% include "repositories/_location_fields.html" %}
+                </div>
+            </div>
+
+            <div class="card mb-3">
+                <div class="card-header"><h2 class="h6 mb-0">2. Password</h2></div>
+                <div class="card-body">
+                    <fieldset class="mb-3">
+                        <legend class="visually-hidden">New or existing repository</legend>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" id="mode-new" value="new"
+                                   {% if values.mode == 'new' %}checked{% endif %}>
+                            <label class="form-check-label" for="mode-new">New repository</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" id="mode-existing" value="existing"
+                                   {% if values.mode == 'existing' %}checked{% endif %}>
+                            <label class="form-check-label" for="mode-existing">Existing repository (it already has backups)</label>
+                        </div>
+                    </fieldset>
+
+                    <label for="password" class="form-label">Repository password</label>
+                    <div class="input-group">
+                        <input type="{{ 'text' if values.mode == 'new' else 'password' }}" class="form-control font-monospace"
+                               id="password" name="password"
+                               value="{{ values.password }}" required spellcheck="false"
+                               autocomplete="off" aria-describedby="password-help">
+                        <button type="button" class="btn btn-outline-secondary" id="password-generate" data-mode="new">
+                            <i class="bi bi-arrow-repeat" aria-hidden="true"></i> Generate
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary" id="password-copy" data-copy="password" data-mode="new">
+                            <i class="bi bi-clipboard" aria-hidden="true"></i> Copy
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary" id="password-toggle" data-mode="existing"
+                                aria-pressed="false" aria-controls="password">
+                            <i class="bi bi-eye" aria-hidden="true"></i> Show
+                        </button>
+                    </div>
+                    <div class="form-text" id="password-help">
+                        <span data-mode="new">restic encrypts everything with this password. It can't be reset or recovered.</span>
+                        <span data-mode="existing">The password the repository was created with.</span>
+                    </div>
+
+                    <div class="form-check mt-3" data-mode="new">
+                        <input class="form-check-input" type="checkbox" id="saved_password" name="saved_password" value="1"
+                               {% if values.saved_password %}checked{% endif %}>
+                        <label class="form-check-label" for="saved_password">
+                            I've saved this password somewhere other than this app. Without it, these backups can't be restored.
+                        </label>
+                    </div>
+                </div>
+            </div>
+
+            <div class="mb-3" id="test-result" role="status" aria-live="polite"></div>
+
+            <div class="d-flex flex-wrap justify-content-between gap-2">
+                <a href="{{ url_for('settings.index') }}#repositories" class="btn btn-outline-secondary">Cancel</a>
+                <div class="d-flex flex-wrap gap-2">
+                    <button type="button" class="btn btn-outline-secondary" id="test-connection">
+                        <i class="bi bi-plug" aria-hidden="true"></i> Test connection
+                    </button>
+                    <button type="submit" class="btn btn-primary" data-mode="new">
+                        <i class="bi bi-plus-lg" aria-hidden="true"></i> Create repository
+                    </button>
+                    <button type="submit" class="btn btn-primary" data-mode="existing">
+                        <i class="bi bi-check-lg" aria-hidden="true"></i> Add repository
+                    </button>
+                </div>
+            </div>
+        </form>
+    </div>
+</div>
+
+{% include "partials/browse_modal.html" %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/browse.js') }}"></script>
+<script src="{{ url_for('static', filename='js/repositories.js') }}"></script>
+{% endblock %}

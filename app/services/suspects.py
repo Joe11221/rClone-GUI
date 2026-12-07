@@ -53,6 +53,21 @@ def exclude_pattern(directory):
     return f"/{escaped}/**"
 
 
+def restic_exclude_pattern(path):
+    """restic exclude for a folder seen during a backup: its absolute path.
+
+    restic matches patterns against absolute paths, so the path itself
+    leaves out just that folder. Returns "" for anything not absolute.
+    """
+    path = (path or "").strip()
+    if len(path) > 1:
+        path = path.rstrip("/\\")
+        if path.endswith(":"):  # a bare drive, "C:"
+            path += "\\"
+    absolute = path.startswith("/") or (len(path) > 2 and path[1] == ":" and path[2] in "/\\")
+    return path if absolute or path.startswith("\\\\") else ""
+
+
 def _is_known(path):
     lower = path.lower()
     return lower.rsplit("/", 1)[-1] in KNOWN_NAMES or lower.endswith(KNOWN_SUFFIXES)

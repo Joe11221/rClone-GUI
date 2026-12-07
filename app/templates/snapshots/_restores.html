@@ -1,0 +1,55 @@
+{# Recent restores. Needs `restores` (routes.snapshots._restore_rows). #}
+{% if restores %}
+<div class="table-responsive snapshot-table-wrap">
+<table class="table mb-0 stack-table">
+    <thead>
+        <tr>
+            <th scope="col">Started</th>
+            <th scope="col">What</th>
+            <th scope="col">To</th>
+            <th scope="col">Result</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for row in restores %}
+        {% set r = row.restore %}
+        <tr id="restore-row-{{ r.id }}">
+            <td class="text-nowrap" data-label="Started">
+                <a href="{{ url_for('snapshots.restore_detail', restore_id=r.id) }}">{{ r.started_at|local_time_sec }}</a>
+                <div class="small text-body-secondary">Snapshot <span class="font-monospace">{{ r.snapshot_id[:8] }}</span>{% if row.job_name %} of {{ row.job_name }}{% if not row.job %} (deleted){% endif %}{% endif %}</div>
+            </td>
+            <td class="font-monospace text-break small" data-label="What">{{ row.what }}</td>
+            <td class="font-monospace text-break small" data-label="To">
+                {{ row.spec.target }}
+                {% if row.spec.mode == 'original' %}<div class="small text-body-secondary">Original location (replace: {{ row.overwrite_label|lower }})</div>{% endif %}
+            </td>
+            <td data-label="Result">
+                {% if r.status == 'running' %}
+                    <span class="badge bg-primary"><i class="bi bi-arrow-repeat" aria-hidden="true"></i> Running</span>
+                    <a href="{{ url_for('ops.running') }}#restore-{{ r.id }}" class="small ms-1">Progress</a>
+                {% elif r.status == 'completed' %}
+                    <span class="badge bg-success"><i class="bi bi-check-lg" aria-hidden="true"></i> Restored</span>
+                    <span class="small ms-1">{{ '{:,}'.format(r.files_restored or 0) }} item{{ '' if r.files_restored == 1 else 's' }}, {{ r.bytes_restored|fmt_bytes }}</span>
+                {% elif r.status == 'stopped' %}
+                    <span class="badge bg-warning text-dark"><i class="bi bi-stop-fill" aria-hidden="true"></i> Stopped</span>
+                {% else %}
+                    <span class="badge bg-danger"><i class="bi bi-x-lg" aria-hidden="true"></i> Failed</span>
+                {% endif %}
+                {% if r.error_message %}<div class="small text-body-secondary">{{ r.error_message }}</div>{% endif %}
+                {% if row.summary.errors %}
+                <details class="small mt-1">
+                    <summary>Show {{ row.summary.errors|length }}{% if r.errors > row.summary.errors|length %} of {{ '{:,}'.format(r.errors) }}{% endif %} errors</summary>
+                    <ul class="font-monospace text-break mb-0 mt-1">
+                        {% for e in row.summary.errors %}<li>{% if e.item %}{{ e.item }}: {% endif %}{{ e.message }}</li>{% endfor %}
+                    </ul>
+                </details>
+                {% endif %}
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+</div>
+{% else %}
+<p class="text-muted p-3 mb-0">No restores yet.</p>
+{% endif %}

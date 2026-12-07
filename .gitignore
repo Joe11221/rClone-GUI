@@ -22,7 +22,7 @@ data/
 .vscode/
 .idea/
 
-# Downloaded by packaging/fetch_rclone.py
+# Downloaded by packaging/fetch_rclone.py and fetch_restic.py
 packaging/bin/
 
 # Test / tooling caches

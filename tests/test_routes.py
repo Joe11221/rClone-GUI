@@ -137,3 +137,25 @@ def test_delete_confirmation_escapes_job_name(client):
     create_job(client, name="Joe's <b>photos</b>")
     page = client.get("/jobs/").data.decode()
     assert "data-confirm=\"Delete job 'Joe&#39;s &lt;b&gt;photos&lt;/b&gt;'? Its schedule" in page
+
+
+def test_browse_reports_a_missing_folder_as_404(client, fake_rclone, monkeypatch):
+    import requests
+
+    def missing(fs, remote="", timeout=None):
+        raise requests.HTTPError("error in ListJSON: directory not found")
+
+    monkeypatch.setattr(fake_rclone, "list_dirs", missing)
+    resp = client.get("/jobs/api/browse?path=/mnt/not-yet")
+    assert resp.status_code == 404
+    assert resp.get_json() == {"error": "This folder doesn't exist.", "missing": True}
+
+
+def test_browse_keeps_other_errors(client, fake_rclone, monkeypatch):
+    def broken(fs, remote="", timeout=None):
+        raise RuntimeError("didn't find section in config file")
+
+    monkeypatch.setattr(fake_rclone, "list_dirs", broken)
+    resp = client.get("/jobs/api/browse?path=nope:")
+    assert resp.status_code == 500
+    assert "section" in resp.get_json()["error"]
