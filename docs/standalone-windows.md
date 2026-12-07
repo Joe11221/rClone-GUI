@@ -46,6 +46,11 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
   children die with it. On the next start, a backup that was running is marked
   interrupted (and resumed if the job auto-resumes), and stale locks are
   removed.
+- **Low priority uses the Job Object too.** For a job with **Run at low
+  priority** ticked, restic starts in the below-normal priority class, and its
+  Job Object holds restic and the rclone it starts to that class. This lowers
+  CPU priority only; the app doesn't change disk priority on Windows. (On Linux the same option uses nice 10 and the lowest best-effort IO
+  priority.)
 - **The rclone watchdog leaves restic alone.** When `rcd` dies and is
   restarted, only rclone runs are resumed or failed. restic backups are
   separate processes and keep running.

@@ -82,9 +82,12 @@
                 {% if run.error_message %}
                 <p class="mb-2 text-break">{{ run.error_message }}</p>
                 {% endif %}
+                {% set used = run.get_config_snapshot() or {} if run.is_restic else {} %}
+                {% set before = used.get('data_added') %}
+                {% set compressed = before is not none and used.get('data_added_packed') is not none and before > (run.bytes_transferred or 0) * 1.05 + 1024 %}
                 {% if run.is_restic and run.is_dry_run and run.status == 'completed' %}
                 <p class="mb-2">
-                    Dry run. Nothing was saved. It would add {{ run.bytes_transferred|fmt_bytes }} to the repository,
+                    Dry run. Nothing was saved. It would add {{ run.bytes_transferred|fmt_bytes }} to the repository{% if compressed %} ({{ before|fmt_bytes }} before compression){% endif %},
                     from {{ "{:,}".format(run.files_transferred or 0) }} new or changed file{{ '' if run.files_transferred == 1 else 's' }}.
                 </p>
                 {% elif run.is_restic and run.is_dry_run and run.status != 'running' %}
@@ -106,7 +109,8 @@
                     {% set finished_dry = run.is_dry_run and run.status == 'completed' %}
                     <div class="col-4">
                         <div class="h5 mb-0">{{ run.bytes_transferred|fmt_bytes if (finished_dry or not run.is_dry_run) else '--' }}</div>
-                        <div class="small text-muted">{{ 'Would add' if run.is_dry_run else 'Added to repository' }}</div>
+                        <div class="small text-muted">{{ 'Would add' if run.is_dry_run else 'Added to repository' }}
+                            {%- if compressed and (finished_dry or not run.is_dry_run) %}<span class="d-block">{{ before|fmt_bytes }} before compression</span>{% endif %}</div>
                     </div>
                     <div class="col-4">
                         <div class="h5 mb-0">{{ "{:,}".format(run.files_transferred or 0) }}</div>
@@ -220,6 +224,10 @@
                     <dt class="col-sm-4 text-muted fw-normal">Upload limit</dt>
                     <dd class="col-sm-8">{{ snapshot.limit_upload_kib }} KiB/s</dd>
                     {% endif %}
+                    {% for label, value in snapshot.settings or [] %}
+                    <dt class="col-sm-4 text-muted fw-normal">{{ label }}</dt>
+                    <dd class="col-sm-8 text-break">{{ value }}</dd>
+                    {% endfor %}
                 </dl>
                 <p class="small text-muted mb-1">Command (the repository and its password are passed privately, not on the command line):</p>
                 <pre class="mb-0 small text-break" style="white-space: pre-wrap">{{ snapshot.argv|join(' ') }}</pre>
@@ -253,6 +261,10 @@
                     <dd class="col-sm-8 text-break">{{ run.job.target_label }}</dd>
                     <dt class="col-sm-4 text-muted fw-normal">Bandwidth limits</dt>
                     <dd class="col-sm-8">{% if run.job.bandwidth_rules %}{{ run.job.bandwidth_rules | length }} rule(s){% else %}None{% endif %}</dd>
+                    {% for label, value in current_settings or [] %}
+                    <dt class="col-sm-4 text-muted fw-normal">{{ label }}</dt>
+                    <dd class="col-sm-8 text-break">{{ value }}</dd>
+                    {% endfor %}
                 </dl>
             </div>
         </details>

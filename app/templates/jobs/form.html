@@ -46,6 +46,11 @@
             'repository_id': ('repository_id', 'Repository'),
             'retention': ('keep_recommended', 'Snapshots to keep'),
             'restic_flags': ('restic_flags', 'Extra backup flags'),
+            'compression': ('compression', 'Compression'),
+            'read_concurrency': ('read_concurrency', 'Files read at once'),
+            'exclude_larger_than': ('exclude_larger_than', 'Skip files larger than'),
+            'exclude_if_present': ('exclude_if_present', 'Skip folders containing'),
+            'change_detection': ('change_detection', 'How changes are detected'),
             'extra_flags': ('extra_flags', 'Extra flags'),
             'schedule_cron': ('schedule_cron', 'Schedule'),
         } %}

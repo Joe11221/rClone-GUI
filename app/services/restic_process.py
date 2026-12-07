@@ -7,6 +7,7 @@ and if the server dies its handles close and the children die with it.
 """
 
 import os
+import platform
 import signal
 import subprocess
 
@@ -16,6 +17,97 @@ IS_WINDOWS = os.name == "nt"
 
 # What a stopped process exits with on Windows; restic uses it for "interrupted".
 STOPPED_EXIT_CODE = 130
+
+# "Run at low priority". Windows: the below-normal priority class, which
+# the job's processes (restic and the rclone it starts) are held to.
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+_JOB_OBJECT_LIMIT_PRIORITY_CLASS = 0x00000020
+# POSIX: nice 10, and the lowest best-effort IO priority (Linux). Both are
+# inherited by anything restic starts.
+LOW_NICE = 10
+_IOPRIO_CLASS_BE = 2
+_IOPRIO_CLASS_SHIFT = 13
+_IOPRIO_WHO_PROCESS = 1
+LOW_IOPRIO = (_IOPRIO_CLASS_BE << _IOPRIO_CLASS_SHIFT) | 7
+# ioprio_set's system call number per Linux architecture.
+_IOPRIO_SET_SYSCALL = {
+    "x86_64": 251, "amd64": 251,
+    "i386": 289, "i686": 289,
+    "aarch64": 30, "arm64": 30,
+    "armv7l": 314, "armv6l": 314,
+    "ppc64le": 273, "s390x": 282, "riscv64": 30,
+}
+
+
+def _linux_ioprio_setter(machine=None):
+    """A function that sets the calling process's IO priority, or None.
+
+    Resolved before the fork: the child only calls it.
+    """
+    number = _IOPRIO_SET_SYSCALL.get((machine or platform.machine()).lower())
+    if number is None:
+        return None
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        syscall = libc.syscall
+    except (OSError, AttributeError, TypeError):
+        return None
+
+    def set_ioprio():
+        return syscall(number, _IOPRIO_WHO_PROCESS, 0, LOW_IOPRIO)
+
+    return set_ioprio
+
+
+def low_priority_preexec(setpriority=None, ioprio=None):
+    """The ``preexec_fn`` that lowers a POSIX child's priority.
+
+    Runs in the child between fork and exec, so it must not raise: a
+    priority that can't be lowered leaves the backup running as normal.
+    """
+    setpriority = setpriority or getattr(os, "setpriority", None)
+
+    def lower():
+        try:
+            setpriority(os.PRIO_PROCESS, 0, LOW_NICE)
+        except (OSError, AttributeError, TypeError):
+            pass
+        if ioprio is not None:
+            try:
+                ioprio()
+            except Exception:
+                pass
+
+    return lower
+
+
+def popen_kwargs(low_priority=False, windows=IS_WINDOWS, linux=None):
+    """Platform options for starting restic."""
+    kwargs = {
+        "stdin": subprocess.DEVNULL,  # restic must never wait for a prompt
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if windows:
+        flags = (
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        )
+        if low_priority:
+            flags |= BELOW_NORMAL_PRIORITY_CLASS
+        kwargs["creationflags"] = flags
+    else:
+        # Its own session, so signals meant for the server don't reach it.
+        kwargs["start_new_session"] = True
+        if low_priority:
+            if linux is None:
+                linux = platform.system() == "Linux"
+            kwargs["preexec_fn"] = low_priority_preexec(
+                ioprio=_linux_ioprio_setter() if linux else None
+            )
+    return kwargs
 
 if IS_WINDOWS:
     import ctypes
@@ -73,13 +165,17 @@ if IS_WINDOWS:
 class _WindowsJob:
     """A Job Object holding one restic process and its children."""
 
-    def __init__(self, pid):
+    def __init__(self, pid, low_priority=False):
         kernel32 = _kernel32()
         self.handle = kernel32.CreateJobObjectW(None, None)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
         info = _ExtendedLimitInformation()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if low_priority:
+            # Every process in the job, including rclone, keeps this class.
+            info.BasicLimitInformation.LimitFlags |= _JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            info.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS
         process = None
         try:
             if not kernel32.SetInformationJobObject(
@@ -117,27 +213,16 @@ class _WindowsJob:
 class ChildProcess:
     """A started restic process with a platform-appropriate stop."""
 
-    def __init__(self, argv, env):
-        kwargs = {
-            "env": env,
-            "stdin": subprocess.DEVNULL,  # restic must never wait for a prompt
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-        }
-        if IS_WINDOWS:
-            kwargs["creationflags"] = (
-                subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-            )
-        else:
-            # Its own session, so signals meant for the server don't reach it.
-            kwargs["start_new_session"] = True
-        self.popen = gsubprocess.Popen(argv, **kwargs)
+    def __init__(self, argv, env, low_priority=False):
+        kwargs = popen_kwargs(low_priority)
+        self.popen = gsubprocess.Popen(argv, env=env, **kwargs)
         self._job = None
         if IS_WINDOWS:
             try:
-                self._job = _WindowsJob(self.popen.pid)
+                self._job = _WindowsJob(self.popen.pid, low_priority=low_priority)
             except OSError:
                 # Already exited, or Job Objects unavailable: plain kill on stop.
+                # The creation flag still set restic's own priority.
                 self._job = None
 
     @property

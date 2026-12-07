@@ -524,3 +524,63 @@ def test_detail_page_has_one_test_button_with_a_busy_state(app, client, restic):
     page = client.get(f"/settings/repositories/{repo_id}").get_data(as_text=True)
     assert page.count('<i class="bi bi-plug" aria-hidden="true"></i> Test connection') == 1
     assert 'data-busy="Testing' in page
+
+
+# --- Format version and pack size ---
+
+
+def config_doc_v(version, repo_id=REPO_ID):
+    return json.dumps({"version": version, "id": repo_id, "chunker_polynomial": "21d336dd0200e5"}, indent=2)
+
+
+def test_created_repositories_record_format_version_2(app, client, restic):
+    restic.fail("cat config", 10, "repository does not exist")
+    restic.on("init", stdout=[{"message_type": "initialized", "id": REPO_ID, "repository": LOCAL}])
+    assert client.post("/settings/repositories/new", data=new_form()).status_code == 302
+    with app.app_context():
+        assert Repository.query.one().format_version == 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_added_repositories_record_their_format_version(app, client, restic, version):
+    restic.on("cat config", stdout_raw=config_doc_v(version))
+    response = client.post("/settings/repositories/new", data=new_form(mode="existing", saved_password=""))
+    assert response.status_code == 302
+    with app.app_context():
+        assert Repository.query.one().format_version == version
+    page = client.get(response.headers["Location"]).get_data(as_text=True)
+    assert "Format version" in page
+    assert ("can't compress" in page.replace("&#39;", "'")) == (version == 1)
+
+
+def test_test_connection_learns_the_format_version(app, client, restic):
+    repo_id = add_repo(app)
+    page = client.get(f"/settings/repositories/{repo_id}").get_data(as_text=True)
+    assert "Not known yet" in page
+    restic.on("cat config", stdout_raw=config_doc_v(1))
+    client.post(f"/settings/repositories/{repo_id}/test")
+    with app.app_context():
+        assert db.session.get(Repository, repo_id).format_version == 1
+    # Upgraded outside the app (restic migrate upgrade_repo_v2).
+    restic.on("cat config", stdout_raw=config_doc_v(2))
+    client.post(f"/settings/repositories/{repo_id}/test")
+    with app.app_context():
+        assert db.session.get(Repository, repo_id).format_version == 2
+
+
+def test_pack_size_is_saved_and_validated(app, client, restic):
+    repo_id = add_repo(app)
+    form = {"name": "ZFS", "kind": "local", "local_path": LOCAL}
+    assert client.post(f"/settings/repositories/{repo_id}", data={**form, "pack_size_mib": "64"}).status_code == 302
+    assert restic.calls() == []  # no need to open the repository
+    with app.app_context():
+        assert db.session.get(Repository, repo_id).pack_size_mib == 64
+    page = client.get(f"/settings/repositories/{repo_id}").get_data(as_text=True)
+    assert 'name="pack_size_mib"\n                           value="64"' in page or 'value="64"' in page
+    for bad in ("2", "129", "big"):
+        response = client.post(f"/settings/repositories/{repo_id}", data={**form, "pack_size_mib": bad})
+        assert response.status_code == 400
+        assert "Pack size: enter a whole number of MiB from 4 to 128" in response.get_data(as_text=True)
+    assert client.post(f"/settings/repositories/{repo_id}", data={**form, "pack_size_mib": ""}).status_code == 302
+    with app.app_context():
+        assert db.session.get(Repository, repo_id).pack_size_mib is None

@@ -171,6 +171,14 @@ class RcloneClient:
         )
         return reply.get("list") or []
 
+    def mkdir(self, fs, remote, timeout=60):
+        """Create the folder ``remote`` inside ``fs`` (and any missing parents)."""
+        return self._call("operations/mkdir", {"fs": fs, "remote": remote}, timeout=timeout)
+
+    def fsinfo(self, fs, timeout=30):
+        """What a remote supports, e.g. Features.BucketBased."""
+        return self._call("operations/fsinfo", {"fs": fs}, timeout=timeout)
+
     def list_dirs(self, fs, remote="", timeout=None):
         return self._call(
             "operations/list",

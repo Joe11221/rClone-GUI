@@ -356,7 +356,7 @@ def test_progress_uses_the_running_page_fields():
     assert stats == {
         "engine": "restic", "stage": "running", "notice": None, "bytes": 4500, "totalBytes": 9000, "eta": 3,
         "transfers": 4, "totalTransfers": 8, "transferring": [{"name": "/a/x.jpg"}],
-        "speed": 1500.0, "errors": 0, "percent": 50.0,
+        "speed": 1500.0, "errors": 0, "percent": 50.0, "noScan": False,
     }
 
 
@@ -515,7 +515,7 @@ def restic_form(repo_id, paths, **overrides):
         "keep_preset": "recommended",
         "exclude_caches": "on",
         "restic_excludes": "*.tmp\nnode_modules\n",
-        "restic_flags": "--exclude-larger-than 2G\n--read-concurrency=4",
+        "restic_flags": "--exclude-file excludes.txt\n--verbose=2",
         "max_retries": "3",
         "retry_delay_seconds": "60",
     }
@@ -543,7 +543,7 @@ def test_create_restic_job(app, client, restic, folders, tmp_path):
         assert job.get_retention() == {"keep_daily": 7, "keep_weekly": 4, "keep_monthly": 12}
         assert job.snapshot_tag.startswith("rcgui-") and len(job.snapshot_tag) == 14
         assert job.get_excludes() == ["*.tmp", "node_modules"]
-        assert job.get_restic_flags() == ["--exclude-larger-than", "2G", "--read-concurrency=4"]
+        assert job.get_restic_flags() == ["--exclude-file", "excludes.txt", "--verbose=2"]
         assert job.get_restic_options()["exclude_caches"] is True
         tag = job.snapshot_tag
         job_id = job.id
@@ -798,3 +798,334 @@ def test_form_error_summary_and_overlap_check(app, client, restic, folders, tmp_
     assert 'href="#restic_flags"' in page and 'href="#source_path_1"' in page
     assert "inside" in page  # the repository sits inside the first folder
     assert '<details class="card mb-3 jf-advanced" id="restic-advanced" open>' in page
+
+
+# --- Backup settings (compression, read concurrency, ...) ---
+
+
+def test_settings_are_passed_to_restic_backup(app, restic, folders, tmp_path):
+    restic.on("backup", stdout=[STATUS, summary()])
+    repo_id = add_repo(app, tmp_path / "repo", format_version=2, pack_size_mib=32)
+    options = {
+        "exclude_caches": False, "iexclude": True, "no_scan": True, "low_priority": True,
+        "exclude_cloud_files": True, "compression": "max", "read_concurrency": 8,
+        "exclude_larger_than": "2G", "exclude_if_present": [".nobackup", "CACHEDIR.TAG"],
+        "change_detection": "ignore_inode",
+    }
+    job_id = add_job(app, repo_id, folders, exclude_patterns='["*.TMP"]',
+                     restic_options=json.dumps(options))
+    run_id = start(app, job_id)
+    run = get_run(app, run_id)
+    assert run.status == "completed", run.error_message
+    argv = backup_call(restic)["argv"]
+
+    def value(flag):
+        return argv[argv.index(flag) + 1]
+
+    assert value("--compression") == "max"
+    assert value("--pack-size") == "32"
+    assert value("--read-concurrency") == "8"
+    assert value("--exclude-larger-than") == "2G"
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--exclude-if-present"] == [
+        ".nobackup", "CACHEDIR.TAG",
+    ]
+    assert value("--iexclude") == "*.TMP" and "--exclude" not in argv
+    assert "--ignore-inode" in argv and "--ignore-ctime" not in argv
+    assert "--no-scan" in argv and "--exclude-caches" not in argv
+    assert ("--exclude-cloud-files" in argv) == (os.name == "nt")
+    assert argv.index("--no-scan") < argv.index("--")
+
+    snapshot = run.get_config_snapshot()
+    assert snapshot["options"]["compression"] == "max"
+    assert snapshot["pack_size_mib"] == 32
+    settings = dict(snapshot["settings"])
+    assert settings["Compression"] == "Max"
+    assert settings["Size scan"] == "Skipped" and settings["Priority"] == "Low"
+
+    with app.test_client() as client:
+        page = client.get(f"/history/{run_id}").get_data(as_text=True)
+    assert "Compression" in page and "Max" in page and "--compression max" in page
+
+
+def test_default_settings_add_no_flags(app, restic, folders, tmp_path):
+    restic.on("backup", stdout=[summary()])
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders)
+    run = get_run(app, start(app, job_id))
+    argv = backup_call(restic)["argv"]
+    for flag in ("--compression", "--pack-size", "--read-concurrency", "--exclude-larger-than",
+                 "--exclude-if-present", "--iexclude", "--exclude-cloud-files",
+                 "--ignore-ctime", "--ignore-inode", "--no-scan"):
+        assert flag not in argv
+    assert dict(run.get_config_snapshot()["settings"]) == {"Compression": "Automatic"}
+
+
+def test_low_priority_reaches_the_child_process(app, restic, folders, tmp_path, monkeypatch):
+    from app.services import restic_client
+
+    seen = []
+    real = restic_client.ChildProcess
+
+    def spy(argv, env, low_priority=False):
+        seen.append((argv[2] if len(argv) > 2 else argv[-1], low_priority))
+        return real(argv, env, low_priority=low_priority)
+
+    monkeypatch.setattr(restic_client, "ChildProcess", spy)
+    restic.on("backup", stdout=[summary()])
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders, restic_options=json.dumps({"low_priority": True}))
+    start(app, job_id)
+    assert ("backup", True) in seen
+    # Retention afterwards runs at normal priority.
+    assert all(not low for name, low in seen if name != "backup")
+
+
+def test_no_scan_progress_has_no_percent_or_eta():
+    status = {"message_type": "status", "percent_done": 0, "bytes_done": 5000, "files_done": 3,
+              "current_files": ["/a"]}
+    stats = progress_from(status, 100.0, no_scan=True)
+    assert stats["noScan"] is True and stats["stage"] == "running"
+    assert stats["percent"] == 0 and stats["eta"] is None
+    assert stats["totalBytes"] == 0 and stats["bytes"] == 5000 and stats["transfers"] == 3
+
+
+def test_running_page_draws_a_no_scan_backup_without_a_percent(app, client, restic, folders, tmp_path):
+    restic.on("backup", stdout=[STATUS], sleep=5)
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders, restic_options=json.dumps({"no_scan": True}))
+    with app.app_context():
+        run = runner_of(app).start_job(db.session.get(Job, job_id))
+        run_id = run.id
+    try:
+        page = client.get("/ops/").get_data(as_text=True)
+        assert 'aria-valuetext="Size not measured"' in page
+        assert wait_for(lambda: runner_of(app).restic.progress(run_id)["noScan"])
+    finally:
+        with app.app_context():
+            runner_of(app).stop_job(db.session.get(RunHistory, run_id))
+
+
+def test_v1_repository_refuses_compression_at_run_time(app, restic, folders, tmp_path):
+    restic.on("backup", stdout=[summary()])
+    repo_id = add_repo(app, tmp_path / "repo", format_version=1)
+    job_id = add_job(app, repo_id, folders, restic_options=json.dumps({"compression": "max"}))
+    run = get_run(app, start(app, job_id))
+    assert run.status == "failed"
+    assert "format version 1, which can't compress" in run.error_message
+    assert not [c for c in restic.calls() if c["argv"][0] == "backup"]
+
+
+def test_unknown_format_version_is_read_before_compressing(app, restic, folders, tmp_path):
+    restic.on("backup", stdout=[summary()])
+    restic.on("cat config", stdout_raw=json.dumps({"version": 1, "id": "ab" * 32}, indent=2))
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders, restic_options=json.dumps({"compression": "off"}))
+    run = get_run(app, start(app, job_id))
+    assert run.status == "failed" and "can't compress" in run.error_message
+    assert restic.commands() == ["cat config"]
+    with app.app_context():
+        assert db.session.get(Repository, repo_id).format_version == 1
+
+    # Once known to be version 2, it isn't asked again.
+    restic.on("cat config", stdout_raw=json.dumps({"version": 2, "id": "ab" * 32}, indent=2))
+    with app.app_context():
+        db.session.get(Repository, repo_id).format_version = None
+        db.session.commit()
+    assert get_run(app, start(app, job_id)).status == "completed"
+    assert get_run(app, start(app, job_id)).status == "completed"
+    assert restic.commands().count("cat config") == 2
+
+
+def test_parse_backup_settings_validates_each_field():
+    good, errors = restic_jobs.parse_backup_settings({
+        "compression": "better", "read_concurrency": "16", "exclude_larger_than": "500M",
+        "exclude_if_present": ".nobackup\n\nCACHEDIR.TAG:Signature: 8a477f597d28d172789f06886806bc55\n.nobackup",
+        "change_detection": "ignore_ctime",
+    })
+    assert errors == {}
+    assert good == {
+        "compression": "better", "read_concurrency": 16, "exclude_larger_than": "500M",
+        "exclude_if_present": [".nobackup", "CACHEDIR.TAG:Signature: 8a477f597d28d172789f06886806bc55"],
+        "change_detection": "ignore_ctime",
+    }
+    empty, errors = restic_jobs.parse_backup_settings({})
+    assert errors == {} and empty == {
+        "compression": "auto", "read_concurrency": None, "exclude_larger_than": "",
+        "exclude_if_present": [], "change_detection": "normal",
+    }
+    for size in ("1.5G", "10kb", "0", "G", "-5M"):
+        assert "exclude_larger_than" in restic_jobs.parse_backup_settings({"exclude_larger_than": size})[1]
+    for size in ("100", "2g", "1T", "10K"):
+        assert restic_jobs.parse_backup_settings({"exclude_larger_than": size})[1] == {}
+    for count in ("0", "65", "two"):
+        assert "read_concurrency" in restic_jobs.parse_backup_settings({"read_concurrency": count})[1]
+    for name in ("sub/.nobackup", r"C:\x", ".."):
+        assert "exclude_if_present" in restic_jobs.parse_backup_settings({"exclude_if_present": name})[1]
+    assert "compression" in restic_jobs.parse_backup_settings({"compression": "zstd"})[1]
+    assert "change_detection" in restic_jobs.parse_backup_settings({"change_detection": "x"})[1]
+
+
+@pytest.mark.parametrize("flag, field", [
+    ("--compression max", "Compression"),
+    ("--read-concurrency=4", "Files read at once"),
+    ("--exclude-larger-than 2G", "Skip files larger than"),
+    ("--exclude-if-present .nobackup", "Skip folders containing"),
+    ("--iexclude *.tmp", "Ignore case"),
+    ("--exclude-cloud-files", "Skip online-only cloud files"),
+    ("--ignore-ctime", "How changes are detected"),
+    ("--ignore-inode", "How changes are detected"),
+    ("--no-scan", "Skip the size scan"),
+    ("--pack-size 64", "repository's page"),
+])
+def test_flags_with_their_own_fields_point_at_them(flag, field):
+    flags, errors = restic_jobs.parse_flags(flag)
+    assert flags == [] and len(errors) == 1
+    assert field in errors[0] and "can't be used here" in errors[0]
+
+
+def test_keep_within_in_the_form_and_its_summary():
+    values = restic_jobs.parse_retention({"keep_preset": "custom", "keep_within_days": "30"})
+    assert values["keep_within_days"] == 30 and values["keep_daily"] is None
+    both = restic_jobs.parse_retention({"keep_preset": "custom", "keep_daily": "7", "keep_within_days": "3"})
+    assert both["keep_daily"] == 7 and both["keep_within_days"] == 3
+    assert restic_jobs.parse_retention({"keep_preset": "all", "keep_within_days": "3"})["keep_within_days"] is None
+    with pytest.raises(restic_jobs.ResticFormError):
+        restic_jobs.parse_retention({"keep_preset": "custom", "keep_within_days": "-1"})
+    assert restic_jobs.describe_retention({"keep_within_days": 30}) == (
+        "Keep every snapshot from the last 30 days"
+    )
+    assert restic_jobs.describe_retention({"keep_daily": 7, "keep_within_days": 1}) == (
+        "Keep the last 7 daily snapshots, plus every snapshot from the last 1 day"
+    )
+    assert restic_jobs.retention_preset({"keep_daily": 7, "keep_weekly": 4, "keep_monthly": 12,
+                                         "keep_within_days": 2}) == "custom"
+
+
+def test_form_saves_and_shows_the_new_settings(app, client, restic, folders, tmp_path):
+    repo_id = add_repo(app, tmp_path / "repo", format_version=2)
+    form = restic_form(
+        repo_id, folders, compression="max", read_concurrency="6", exclude_larger_than="1g",
+        exclude_if_present=".nobackup\n", change_detection="ignore_inode", no_scan="on",
+        low_priority="on", iexclude="on", exclude_cloud_files="on",
+        keep_preset="custom", keep_daily="7", keep_within_days="14",
+    )
+    response = client.post("/jobs/create", data=form)
+    assert response.status_code == 302, response.get_data(as_text=True)
+    with app.app_context():
+        job = Job.query.one()
+        options = job.get_restic_options()
+        assert options["compression"] == "max" and options["read_concurrency"] == 6
+        assert options["exclude_larger_than"] == "1g"
+        assert options["exclude_if_present"] == [".nobackup"]
+        assert options["change_detection"] == "ignore_inode"
+        assert options["no_scan"] and options["low_priority"] and options["iexclude"]
+        assert options["exclude_cloud_files"] == (os.name == "nt")
+        assert job.keep_within_days == 14 and job.keep_daily == 7
+        job_id = job.id
+    page = client.get(f"/jobs/{job_id}/edit").get_data(as_text=True)
+    assert 'value="max" data-help="Smallest and slowest. Suits slow uploads and fast CPUs." selected>Max</option>' in page
+    assert 'selected>Ignore inode numbers</option>' in page
+    assert 'id="read_concurrency" name="read_concurrency" value="6"' in page
+    assert 'id="keep_within_days" name="keep_within_days"\n                       value="14"' in page or 'value="14"' in page
+    assert ".nobackup</textarea>" in page
+    assert 'id="no_scan" name="no_scan"\n                   data-default-checked="0" checked' in page
+
+
+def test_form_refuses_compression_on_a_version_1_repository(app, client, restic, folders, tmp_path):
+    repo_id = add_repo(app, tmp_path / "repo", format_version=1)
+    response = client.post("/jobs/create", data=restic_form(repo_id, folders, compression="max"))
+    assert response.status_code == 400
+    page = response.get_data(as_text=True).replace("&#39;", "'")
+    assert 'id="compression-error"' in page and "format version 1, which can't compress" in page
+    assert "<details class=\"card mb-3 jf-advanced\" id=\"restic-advanced\" open>" in page
+    # Automatic is fine on any repository; an unknown version isn't refused.
+    assert client.post("/jobs/create", data=restic_form(repo_id, folders)).status_code == 302
+    other = add_repo(app, tmp_path / "repo2", name="Other")
+    assert client.post("/jobs/create", data=restic_form(other, folders, name="B", compression="max")).status_code == 302
+
+
+def test_form_rejects_bad_setting_values(app, client, restic, folders, tmp_path):
+    repo_id = add_repo(app, tmp_path / "repo")
+    response = client.post("/jobs/create", data=restic_form(
+        repo_id, folders, exclude_larger_than="1.5G", read_concurrency="100",
+        exclude_if_present="a/b",
+    ))
+    assert response.status_code == 400
+    page = response.get_data(as_text=True)
+    for field in ("exclude_larger_than", "read_concurrency", "exclude_if_present"):
+        assert f'id="{field}-error"' in page
+    with app.app_context():
+        assert Job.query.count() == 0
+
+
+# --- Review fixes ---
+
+
+def test_added_to_repository_is_the_compressed_size(app, client, restic, folders, tmp_path):
+    restic.on("backup", stdout=[summary(data_added=19_000_000, data_added_packed=2_350_000)])
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders)
+    run_id = start(app, job_id)
+    run = get_run(app, run_id)
+    assert run.bytes_transferred == 2_350_000
+    snapshot = run.get_config_snapshot()
+    assert (snapshot["data_added"], snapshot["data_added_packed"]) == (19_000_000, 2_350_000)
+    page = client.get(f"/history/{run_id}").get_data(as_text=True)
+    assert "Added to repository" in page and "before compression" in page
+
+
+def test_added_falls_back_to_data_added_without_a_packed_size(app, client, restic, folders, tmp_path):
+    from app.services.restic_runner import added_bytes
+
+    assert added_bytes({"data_added": 500}) == 500
+    assert added_bytes({"data_added": 500, "data_added_packed": 0}) == 0
+    restic.on("backup", stdout=[summary(data_added=4096, dry_run=True)])
+    repo_id = add_repo(app, tmp_path / "repo")
+    job_id = add_job(app, repo_id, folders)
+    run_id = start(app, job_id, dry_run=True)
+    assert get_run(app, run_id).bytes_transferred == 4096
+    assert "before compression" not in client.get(f"/history/{run_id}").get_data(as_text=True)
+
+
+def test_snapshot_list_shows_the_stored_size():
+    from app.services.snapshots import parse_snapshot
+
+    raw = {"id": SNAPSHOT, "time": "2026-12-07T10:00:00Z", "paths": ["/a"],
+           "summary": {"data_added": 19_000_000, "data_added_packed": 2_350_000}}
+    parsed = parse_snapshot(raw)
+    assert parsed["data_added"] == 2_350_000 and parsed["data_added_raw"] == 19_000_000
+    del raw["summary"]["data_added_packed"]
+    assert parse_snapshot(raw)["data_added"] == 19_000_000
+
+
+def test_history_lists_current_settings_like_the_run_settings(app, client, restic, folders, tmp_path):
+    restic.on("backup", stdout=[summary()])
+    repo_id = add_repo(app, tmp_path / "repo", pack_size_mib=64)
+    job_id = add_job(app, repo_id, folders, restic_options=json.dumps({"compression": "max"}))
+    run_id = start(app, job_id)
+    with app.app_context():
+        job = db.session.get(Job, job_id)
+        job.restic_options = json.dumps({"compression": "off", "no_scan": True})
+        db.session.commit()
+    page = client.get(f"/history/{run_id}").get_data(as_text=True)
+    current = page[page.index("Current job settings"):]
+    used = page[page.index("Settings used for this run"):page.index("Current job settings")]
+    assert "Max" in used and "Off" in current
+    assert "Pack size" in current and "64 MiB" in current and "Size scan" in current
+
+
+def test_review_wording_fixes():
+    assert restic_jobs.describe_retention({"keep_last": 2}) == "Keep the last 2 snapshots"
+    assert restic_jobs.describe_retention({"keep_last": 2, "keep_daily": 7, "keep_weekly": 4}) == (
+        "Keep the last 2 snapshots, plus the last 7 daily and 4 weekly snapshots"
+    )
+    errors = restic_jobs.parse_backup_settings({"exclude_larger_than": "0"})[1]
+    assert errors["exclude_larger_than"].startswith("Enter a size more than 0")
+    assert "more than 0" in restic_jobs.parse_backup_settings({"exclude_larger_than": "0M"})[1]["exclude_larger_than"]
+
+
+def test_select_labels_are_short_with_help_for_the_choice(client, restic):
+    page = client.get("/jobs/create").get_data(as_text=True).replace("&#39;", "'")
+    assert '<option value="max" data-help="Smallest and slowest. Suits slow uploads and fast CPUs." >Max</option>' in page
+    assert 'data-option-help="compression">Fast, and skips data that doesn\'t shrink.' in page
+    assert 'data-option-help="change_detection"' in page

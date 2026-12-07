@@ -51,7 +51,7 @@
                 data-original-name="{{ job.repository.name if job and job.repository else '' }}">
             <option value="">Choose a repository</option>
             {% for repo in repositories %}
-            <option value="{{ repo.id }}" {{ 'selected' if f.repository_id == repo.id }}{% if repo.append_only %} data-append-only="1"{% endif %}>{{ repo.name }} ({{ repo.display_location }})</option>
+            <option value="{{ repo.id }}" {{ 'selected' if f.repository_id == repo.id }}{% if repo.append_only %} data-append-only="1"{% endif %}{% if repo.format_version %} data-format-version="{{ repo.format_version }}"{% endif %}>{{ repo.name }} ({{ repo.display_location }})</option>
             {% endfor %}
         </select>
         {{ field_errors('repository_id') }}
@@ -99,6 +99,14 @@
                        value="{{ f[name] }}" min="0" max="100000">
             </div>
             {% endfor %}
+            <div class="jf-keep-within">
+                <label for="keep_within_days" class="form-label small mb-1">Everything from the last (days)</label>
+                <input type="number" class="form-control form-control-sm" id="keep_within_days" name="keep_within_days"
+                       value="{{ f.keep_within_days }}" min="0" max="36500" aria-describedby="keep_within_help">
+                <div class="form-text" id="keep_within_help">
+                    Keeps every snapshot from this many days, on top of the counts above (<code>--keep-within</code>).
+                </div>
+            </div>
         </div>
         {{ field_errors('retention') }}
         <div class="form-text">

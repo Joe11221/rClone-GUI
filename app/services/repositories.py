@@ -179,6 +179,7 @@ def form_fields(repo):
         "rclone_path": "",
         "custom_location": "",
         "append_only": repo.append_only,
+        "pack_size_mib": repo.pack_size_mib or "",
     }
     location = repo.location or ""
     if repo.kind == "local":
@@ -287,6 +288,44 @@ def display_location(kind, location):
     return location
 
 
+def format_version_from(result):
+    """The repository format version from ``cat config`` output, or None."""
+    data = result.data if isinstance(result.data, dict) else {}
+    version = data.get("version")
+    return version if isinstance(version, int) and not isinstance(version, bool) else None
+
+
+def note_format_version(repo, result):
+    """Record the format version ``cat config`` reported. True if it changed."""
+    version = format_version_from(result)
+    if version is None or version == repo.format_version:
+        return False
+    repo.format_version = version
+    return True
+
+
+# restic's own limits for --pack-size, in MiB.
+MIN_PACK_SIZE = 4
+MAX_PACK_SIZE = 128
+
+
+def parse_pack_size(text):
+    """The pack size in MiB from the form, or None for restic's default."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        number = int(text)
+    except ValueError:
+        number = 0
+    if not MIN_PACK_SIZE <= number <= MAX_PACK_SIZE:
+        raise RepoFormError(
+            f"Pack size: enter a whole number of MiB from {MIN_PACK_SIZE} to "
+            f"{MAX_PACK_SIZE}, or leave it empty for restic's default."
+        )
+    return number
+
+
 def apply_test_result(repo, result):
     """Update the repo's status after it was opened (or not)."""
     if result.outcome == "ok":
@@ -297,6 +336,7 @@ def apply_test_result(repo, result):
         found = repo_id_from(result)
         if found and not repo.restic_repo_id:
             repo.restic_repo_id = found
+        note_format_version(repo, result)
         return
     if result.outcome == "bad_password":
         repo.status, repo.status_detail = "bad_password", "The saved password doesn't open this repository."

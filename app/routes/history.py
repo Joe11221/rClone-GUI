@@ -57,6 +57,11 @@ def detail(run_id):
     error_count = RunError.query.filter_by(run_id=run.id).count()
     forget = None
     snapshot_kept = None  # True / False when known: is the snapshot still there?
+    current_settings = None
+    if run.is_restic and run.job is not None and run.job.is_restic:
+        from app.services.restic_jobs import describe_settings
+
+        current_settings = describe_settings(run.job.get_restic_options(), run.job.repository)
     if run.is_restic:
         from flask import current_app
 
@@ -71,5 +76,5 @@ def detail(run_id):
                 snapshot_kept = run.snapshot_id in known
     return render_template(
         "history/detail.html", run=run, error_count=error_count, forget=forget,
-        snapshot_kept=snapshot_kept,
+        snapshot_kept=snapshot_kept, current_settings=current_settings,
     )

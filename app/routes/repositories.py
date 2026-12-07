@@ -149,6 +149,8 @@ def create_repository():
         append_only=append_only,
         status="ok",
         restic_repo_id=repo_id_from(init_result or opened),
+        # restic 0.14 and later create format version 2 (the app needs 0.20).
+        format_version=2 if init_result is not None else repo_service.format_version_from(opened),
     )
     try:
         repo.set_password(password)
@@ -308,6 +310,7 @@ def update(repo_id):
     form = request.form
     values = _new_form_values(form)
     values["append_only"] = form.get("append_only") in ("1", "on")
+    values["pack_size_mib"] = form.get("pack_size_mib", "")
 
     def fail(message, mismatch=None):
         flash(message, "danger" if mismatch is None else "warning")
@@ -324,6 +327,7 @@ def update(repo_id):
         kind, location, env, append_only = repo_service.parse_location(
             form, existing=repo, known_remotes=_known_remotes()
         )
+        pack_size = repo_service.parse_pack_size(form.get("pack_size_mib"))
         old_env = repo.get_env()
     except repo_service.RepoFormError as exc:
         return fail(str(exc))
@@ -375,12 +379,14 @@ def update(repo_id):
     repo.kind = kind
     repo.location = location
     repo.append_only = append_only
+    repo.pack_size_mib = pack_size
     if moved:
         try:
             repo.set_env(env)
         except SecretsError as exc:
             return fail(str(exc))
         repo.restic_repo_id = new_repo_id or repo.restic_repo_id
+        repo_service.note_format_version(repo, result)
         repo.status, repo.status_detail = "ok", None
         repo_service.record_task(repo, "test", result, started)
     db.session.commit()

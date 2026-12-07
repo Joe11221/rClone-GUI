@@ -258,7 +258,7 @@ class ResticProcess:
                 line = raw.decode("utf-8", errors="replace")
                 message = parse_line(line)
                 message["stream"] = name
-                kind = message["message_type"]
+                kind = message.get("message_type")
                 if kind == "summary":
                     self.summary = message
                 elif kind == "status":
@@ -274,9 +274,9 @@ class ResticProcess:
                 else:
                     if kind == "error":
                         self.error_count += 1
-                    if message["message_type"] == "exit_error":
+                    if kind == "exit_error":
                         self._exit_error = message
-                    elif message["message_type"] == "text" and message["text"].strip():
+                    elif kind == "text" and message["text"].strip():
                         text = tidy_text(message["text"].strip())
                         self._stderr_tail.append(text)
                         if self._fail_fast and not self.gave_up:
@@ -365,7 +365,7 @@ class ResticProcess:
             error=error,
             stderr_tail=list(self._stderr_tail),
             messages=(
-                [m for m in self._stdout_messages if m["message_type"] != "text"]
+                [m for m in self._stdout_messages if m.get("message_type") != "text"]
                 if self._keep_output
                 else [self.summary] if self.summary else []
             ),
@@ -447,19 +447,21 @@ class ResticClient:
 
     def spawn(
         self, target, command, args=(), timeout=None, fail_fast=False,
-        keep_output=True, **build,
+        keep_output=True, low_priority=False, **build,
     ):
         """Start a command and return a ResticProcess to stream it.
 
         ``fail_fast`` stops it as soon as the repository proves unreachable.
         ``keep_output=False`` is for long streams (backups): the caller reads
         ``messages`` as they come, and only the summary is kept.
+        ``low_priority`` runs it, and anything it starts, at lower CPU (and on
+        Linux, IO) priority.
         """
         argv = self.build_argv(target, command, args, **build)
         env = self.build_env(target) if target is not None else self._bare_env()
         logger.debug("Starting restic %s", " ".join(command))
         try:
-            child = ChildProcess(argv, env)
+            child = ChildProcess(argv, env, low_priority=low_priority)
         except (FileNotFoundError, PermissionError) as exc:
             raise ResticNotAvailable(
                 f"restic could not be started ({self._prefix()[-1]}): {exc}"

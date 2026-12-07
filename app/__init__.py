@@ -99,6 +99,10 @@ def _ensure_columns():
         "ALTER TABLE run_history ADD COLUMN snapshot_id VARCHAR(64)",
         "ALTER TABLE job ADD COLUMN health_cause VARCHAR(20)",
         "ALTER TABLE restore ADD COLUMN job_name VARCHAR(200)",
+        # more restic settings
+        "ALTER TABLE job ADD COLUMN keep_within_days INTEGER",
+        "ALTER TABLE repository ADD COLUMN format_version INTEGER",
+        "ALTER TABLE repository ADD COLUMN pack_size_mib INTEGER",
     ]
     for sql in migrations:
         try:

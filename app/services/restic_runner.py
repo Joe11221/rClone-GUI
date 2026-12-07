@@ -31,6 +31,7 @@ from app.services.restic_client import (
     ResticNotAvailable,
     tidy_text,
 )
+from app.services.restic_jobs import compression_refusal, describe_settings
 from app.services.run_errors import record_failures
 from app.services.secrets_store import SecretsError
 
@@ -65,6 +66,9 @@ class ActiveBackup:
     repo_id: int
     dry_run: bool
     args: list
+    # --no-scan: restic reports no totals, so there is no percent or ETA.
+    no_scan: bool = False
+    low_priority: bool = False
     greenlet: object = None
     process: object = None
     waiting: bool = False
@@ -186,7 +190,16 @@ def failure_message(result, repo):
     return f"restic exited with code {code}."
 
 
-def progress_from(status, speed, notice=None):
+def added_bytes(summary):
+    """Bytes a backup added to the repository: ``data_added_packed`` (after
+    compression), else ``data_added`` (before it) from older summaries."""
+    packed = summary.get("data_added_packed")
+    if isinstance(packed, (int, float)) and not isinstance(packed, bool):
+        return int(packed)
+    return int(summary.get("data_added") or 0)
+
+
+def progress_from(status, speed, notice=None, no_scan=False):
     """A restic status message in the fields the Running page reads.
 
     ``stage`` is "opening" before restic's first progress report, then
@@ -195,6 +208,9 @@ def progress_from(status, speed, notice=None):
     before it has finished uploading and saving the snapshot.
     """
     percent = status.get("percent_done") or 0
+    if no_scan:
+        # restic reports 0% throughout: without the scan it has no total.
+        percent = 0
     if not status:
         stage = "opening"
     elif percent >= 1:
@@ -217,6 +233,7 @@ def progress_from(status, speed, notice=None):
         "speed": 0 if stage == "finishing" else speed,
         "errors": status.get("error_count") or 0,
         "percent": round(percent * 100, 1),
+        "noScan": bool(no_scan),
     }
 
 
@@ -251,7 +268,9 @@ class ResticRunner:
         entry = self.active.get(run_id)
         if entry is None:
             return None
-        return progress_from(entry.last_status or {}, entry.speed, entry.notice)
+        return progress_from(
+            entry.last_status or {}, entry.speed, entry.notice, no_scan=entry.no_scan
+        )
 
     def wait(self, run_id, timeout=None):
         """Block until a backup's greenlet ends (tests, Stop)."""
@@ -278,8 +297,27 @@ class ResticRunner:
             args.append("--one-file-system")
         if options["skip_if_unchanged"]:
             args.append("--skip-if-unchanged")
+        if options["compression"] != "auto":
+            args += ["--compression", options["compression"]]
+        if repo is not None and repo.pack_size_mib:
+            args += ["--pack-size", str(repo.pack_size_mib)]
+        if options["read_concurrency"]:
+            args += ["--read-concurrency", str(options["read_concurrency"])]
+        if options["exclude_larger_than"]:
+            args += ["--exclude-larger-than", options["exclude_larger_than"]]
+        for name in options["exclude_if_present"]:
+            args += ["--exclude-if-present", name]
+        if options["exclude_cloud_files"] and os.name == "nt":
+            args.append("--exclude-cloud-files")
+        if options["change_detection"] == "ignore_ctime":
+            args.append("--ignore-ctime")
+        elif options["change_detection"] == "ignore_inode":
+            args.append("--ignore-inode")
+        if options["no_scan"]:
+            args.append("--no-scan")
+        exclude_flag = "--iexclude" if options["iexclude"] else "--exclude"
         for pattern in job.get_excludes():
-            args += ["--exclude", pattern]
+            args += [exclude_flag, pattern]
         if limit_kib:
             args += ["--limit-upload", str(limit_kib)]
         if dry_run:
@@ -322,6 +360,10 @@ class ResticRunner:
             return self._fail_at_start(
                 run, "This job has no folders to back up. Edit the job and add one."
             )
+        options = job.get_restic_options()
+        refusal = compression_refusal(options["compression"], repo)
+        if refusal:
+            return self._fail_at_start(run, refusal)
 
         if not dry_run and not override:
             held = preflight(paths, repo)
@@ -340,7 +382,8 @@ class ResticRunner:
         run.config_snapshot = _snapshot_json(job, repo, ["restic", *argv[prefix_len:]], limit_kib, dry_run)
 
         entry = ActiveBackup(
-            run_id=run.id, job_id=job.id, repo_id=repo.id, dry_run=dry_run, args=args
+            run_id=run.id, job_id=job.id, repo_id=repo.id, dry_run=dry_run, args=args,
+            no_scan=options["no_scan"], low_priority=options["low_priority"],
         )
         if self.gate.shared_blocked(repo.id):
             run.phase = "waiting"
@@ -414,12 +457,16 @@ class ResticRunner:
             return
         try:
             target = repo.target()
+            refusal = self._check_compression(job, repo, target)
+            if refusal:
+                self._finish_failed(run, refusal, retry=False)
+                return
             # Fail fast while the repository is being opened: an offline
             # server shouldn't keep a backup at 0% while restic retries for
             # a quarter of an hour. Once under way, restic's retries stand.
             process = self._client().spawn(
                 target, ["backup"], entry.args, keep_output=False, retry_lock=True,
-                fail_fast=OPENING,
+                fail_fast=OPENING, low_priority=entry.low_priority,
             )
         except (ResticNotAvailable, SecretsError) as exc:
             self._finish_failed(run, str(exc), retry=False)
@@ -467,6 +514,26 @@ class ResticRunner:
             self._flush_errors(run, pending)
         self._finish(entry, run, job, repo, process, result)
 
+    def _check_compression(self, job, repo, target):
+        """Why the backup can't compress as asked, or None.
+
+        A repository whose format version isn't known yet (added before the
+        app recorded it) is asked once; restic itself would quietly store
+        the data uncompressed on a version 1 repository.
+        """
+        if job is None:
+            return None
+        compression = job.get_restic_options()["compression"]
+        if compression == "auto":
+            return None
+        if repo.format_version is None:
+            from app.services.repositories import note_format_version
+
+            result = self._client().cat_config(target, timeout=PREFLIGHT_TIMEOUT)
+            if result.ok and note_format_version(repo, result):
+                db.session.commit()
+        return compression_refusal(compression, repo)
+
     @staticmethod
     def _speed(entry, status):
         now = time.monotonic()
@@ -506,7 +573,8 @@ class ResticRunner:
         run.finished_at = datetime.utcnow()
         run.phase = None
         if summary:
-            run.bytes_transferred = summary.get("data_added") or 0
+            # What the repository grew by: after compression, when restic says.
+            run.bytes_transferred = added_bytes(summary)
             run.files_transferred = (summary.get("files_new") or 0) + (
                 summary.get("files_changed") or 0
             )
@@ -518,6 +586,9 @@ class ResticRunner:
             snapshot = run.get_config_snapshot() or {}
             snapshot["exit_code"] = result.code
             snapshot["outcome"] = result.outcome
+            if summary:
+                snapshot["data_added"] = summary.get("data_added")
+                snapshot["data_added_packed"] = summary.get("data_added_packed")
             run.config_snapshot = _json(snapshot)
         if entry.stop_requested:
             run.status = "stopped"
@@ -746,6 +817,7 @@ def _json(value):
 def _snapshot_json(job, repo, argv, limit_kib, dry_run):
     """What the run used, for its History page. No secrets: the repository
     location and password only ever go through restic's environment."""
+    options = job.get_restic_options()
     return _json({
         "engine": "restic",
         "repository": {"id": repo.id, "name": repo.name},
@@ -755,4 +827,8 @@ def _snapshot_json(job, repo, argv, limit_kib, dry_run):
         "retention": job.get_retention(),
         "limit_upload_kib": limit_kib,
         "dry_run": dry_run,
+        "options": options,
+        "pack_size_mib": repo.pack_size_mib,
+        "format_version": repo.format_version,
+        "settings": describe_settings(options, repo),
     })

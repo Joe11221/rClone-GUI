@@ -4,6 +4,7 @@ Skipped when no restic binary is found (packaging/bin/restic.exe on Windows,
 or restic on PATH).
 """
 
+import os
 import shutil
 from pathlib import Path
 
@@ -796,3 +797,247 @@ def test_a_killed_reader_leaves_a_lock_that_unlock_clears(client, tmp_path):
     assert len(lock_ids()) == 1
     assert client.unlock(target(repo), timeout=60).ok
     assert lock_ids() == []
+
+
+# --- More backup settings ---
+
+
+def _set_options(app, job_id, **options):
+    import json
+
+    from app.extensions import db
+    from app.models import Job
+
+    with app.app_context():
+        job = db.session.get(Job, job_id)
+        saved = json.loads(job.restic_options or "{}")
+        saved.update(options)
+        job.restic_options = json.dumps(saved)
+        db.session.commit()
+
+
+def test_compression_max_on_a_version_2_repository(real_app, tmp_path):
+    job_id, repo_dir, folders = _job_on_new_repo(real_app, tmp_path)
+    # Very compressible: 8 MiB of one repeated line.
+    (Path(folders[0]) / "log.txt").write_text("the same line again\n" * 420_000, encoding="utf-8")
+    _set_options(real_app, job_id, compression="max")
+    run = _start(real_app, job_id)
+    assert run.status == "completed", run.error_message
+    snapshot = run.get_config_snapshot()
+    argv = snapshot["argv"]
+    assert argv[argv.index("--compression") + 1] == "max"
+    assert dict(snapshot["settings"])["Compression"] == "Max"
+
+    import json
+    import subprocess
+
+    stats = subprocess.run(
+        [BINARY, "stats", "--json", "--mode", "raw-data", "--no-cache"],
+        # Drop inherited RESTIC_* (the Docker image sets RESTIC_HOST, which
+        # would make stats count only that host's snapshots).
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("RESTIC_")},
+            "RESTIC_REPOSITORY": str(repo_dir),
+            "RESTIC_PASSWORD": "integration-pw",
+        },
+        capture_output=True, text=True, timeout=60,
+    )
+    assert stats.returncode == 0, stats.stderr
+    assert json.loads(stats.stdout)["compression_ratio"] > 20, stats.stdout
+
+
+def test_version_1_repository_is_refused_at_save_and_at_run_time(real_app, tmp_path):
+    from app.extensions import db
+    from app.models import Job, Repository, RunHistory
+
+    repo_dir = tmp_path / "v1"
+    made = ResticClient(binary=BINARY, cache_dir=str(tmp_path / "cache")).run(
+        target(repo_dir), ["init"], ["--repository-version", "1"], timeout=60
+    )
+    assert made.ok, made
+    folder = tmp_path / "data"
+    folder.mkdir()
+    (folder / "a.txt").write_text("a" * 10_000, encoding="utf-8")
+    client = real_app.test_client()
+
+    # Added through the app: the format version is read from the repository.
+    response = client.post("/settings/repositories/new", data={
+        "name": "Old", "kind": "local", "local_path": str(repo_dir), "mode": "existing",
+        "password": "integration-pw",
+    })
+    assert response.status_code == 302, response.get_data(as_text=True)
+    with real_app.app_context():
+        repo = Repository.query.one()
+        assert repo.format_version == 1
+        repo_id = repo.id
+
+    form = {
+        "engine": "restic", "name": "Old repo", "source_paths": [str(folder)],
+        "repository_id": str(repo_id), "keep_preset": "all", "compression": "max",
+        "max_retries": "3", "retry_delay_seconds": "60",
+    }
+    refused = client.post("/jobs/create", data=form)
+    assert refused.status_code == 400
+    assert "can&#39;t compress" in refused.get_data(as_text=True)
+    assert client.post("/jobs/create", data={**form, "compression": "auto"}).status_code == 302
+
+    # A job saved before the version was known, then run: refused, nothing stored.
+    with real_app.app_context():
+        repo = db.session.get(Repository, repo_id)
+        repo.format_version = None
+        job = Job.query.one()
+        job_id = job.id
+        db.session.commit()
+    _set_options(real_app, job_id, compression="max")
+    run = _start(real_app, job_id)
+    assert run.status == "failed"
+    assert "format version 1, which can't compress" in run.error_message
+    with real_app.app_context():
+        assert db.session.get(Repository, repo_id).format_version == 1
+        assert RunHistory.query.filter_by(snapshot_id=None).count() == 1
+    assert _snapshots(tmp_path, repo_dir) == []
+
+    _set_options(real_app, job_id, compression="auto")
+    assert _start(real_app, job_id).status == "completed"
+
+
+def test_forget_keep_within_keeps_recent_snapshots(real_app, tmp_path):
+    """--keep-within 3d plus keep_last 1: everything from the last 3 days stays,
+    older snapshots go, except the newest (kept by keep_last anyway)."""
+    from datetime import datetime, timedelta
+
+    from app.models import RepoTask
+
+    job_id, repo_dir, folders = _job_on_new_repo(
+        real_app, tmp_path, keep_last=1, keep_within_days=3
+    )
+    client = ResticClient(binary=BINARY, cache_dir=str(tmp_path / "cache"), host="test-host")
+    now = datetime.now().replace(microsecond=0)
+    made = {}
+    for days in (10, 5, 2.5, 1):
+        stamp = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        (tmp_path / "photos" / "a.jpg").write_text(stamp, encoding="utf-8")
+        result = client.run(target(repo_dir), ["backup"], [
+            "--host", "test-host", "--tag", "rcgui", "--tag", "rcgui-int00001",
+            "--time", stamp, "--", *folders,
+        ], timeout=120)
+        assert result.ok, result
+        made[days] = result.messages[-1]["snapshot_id"]
+
+    (tmp_path / "photos" / "a.jpg").write_text("today", encoding="utf-8")
+    run = _start(real_app, job_id)
+    assert run.status == "completed", run.error_message
+    assert real_app.config["MAINTENANCE"].wait_idle(timeout=300)
+    with real_app.app_context():
+        task = RepoTask.query.filter_by(kind="forget").one()
+        assert task.status == "completed", task.error_message
+    kept = {s["id"] for s in _snapshots(tmp_path, repo_dir, "--tag", "rcgui-int00001")}
+    assert kept == {run.snapshot_id, made[2.5], made[1]}
+
+
+def _wait_for_status(app, run_id, timeout=60):
+    import gevent
+
+    runner = app.config["JOB_RUNNER"]
+    for _ in range(int(timeout / 0.02)):
+        entry = runner.restic.active.get(run_id)
+        if entry is not None and entry.last_status and entry.process is not None:
+            return entry
+        gevent.sleep(0.02)
+    raise AssertionError("no progress from restic")
+
+
+def test_no_scan_backup_shows_progress_without_percent(real_app, tmp_path, monkeypatch):
+    import os
+
+    from app.extensions import db
+    from app.models import Job
+    from app.services import restic_client
+
+    monkeypatch.setattr(restic_client, "PROGRESS_FPS", "10")
+    job_id, _, folders = _job_on_new_repo(real_app, tmp_path)
+    for i in range(4):
+        (Path(folders[0]) / f"big{i}.bin").write_bytes(os.urandom(48 * 1024 * 1024))
+    _set_options(real_app, job_id, no_scan=True)
+    runner = real_app.config["JOB_RUNNER"]
+    with real_app.app_context():
+        run_id = runner.start_job(db.session.get(Job, job_id)).id
+    _wait_for_status(real_app, run_id)
+    seen = []
+    while runner.restic.is_active(run_id):
+        progress = runner.restic.progress(run_id)
+        if progress and progress["stage"] != "opening":
+            seen.append(progress)
+        import gevent
+
+        gevent.sleep(0.05)
+    runner.restic.wait(run_id, timeout=180)
+    assert seen
+    assert all(p["noScan"] and p["percent"] == 0 and p["eta"] is None and p["totalBytes"] == 0
+               for p in seen)
+    assert all(p["stage"] == "running" for p in seen)
+    assert max(p["bytes"] for p in seen) > 0
+    with real_app.app_context():
+        from app.models import RunHistory
+
+        run = db.session.get(RunHistory, run_id)
+        assert run.status == "completed", run.error_message
+        assert "--no-scan" in run.get_config_snapshot()["argv"]
+        assert run.checks == 7  # 3 small files and 4 big ones
+
+
+@pytest.mark.skipif(os.name != "nt" or RCLONE is None, reason="Windows priority classes, with rclone")
+def test_low_priority_applies_to_restic_and_its_rclone(real_app, tmp_path, monkeypatch):
+    """An rclone: repository, so restic starts rclone: both run below normal."""
+    import json
+    import subprocess
+
+    import gevent
+
+    from app.extensions import db
+    from app.models import BandwidthRule, Job, Repository, RunHistory
+    from app.services import restic_client
+
+    monkeypatch.setattr(restic_client, "PROGRESS_FPS", "10")
+    real_app.config["RESTIC_CLIENT"].rclone_binary = RCLONE
+    location = "rclone:" + str(tmp_path / "rrepo").replace("\\", "/")
+    rtarget = RepoTarget(kind="rclone", location=location, password="integration-pw")
+    setup = ResticClient(binary=BINARY, cache_dir=str(tmp_path / "cache"), rclone_binary=RCLONE)
+    assert setup.init(rtarget, timeout=120).ok
+    folder = tmp_path / "data"
+    folder.mkdir()
+    (folder / "big.bin").write_bytes(os.urandom(8 * 1024 * 1024))
+    with real_app.app_context():
+        repo = Repository(name="Via rclone", kind="rclone", location=location, status="ok")
+        repo.set_password("integration-pw")
+        db.session.add(repo)
+        db.session.flush()
+        job = Job(name="Low", source=str(folder), destination="", engine="restic",
+                  repository_id=repo.id, source_paths=json.dumps([str(folder)]),
+                  snapshot_tag="rcgui-low00001", restic_options=json.dumps({"low_priority": True}))
+        db.session.add(job)
+        db.session.flush()
+        # Slowed down, so it is still running while it is looked at.
+        db.session.add(BandwidthRule(job_id=job.id, limit_value=256, limit_unit="KiB"))
+        db.session.commit()
+        job_id = job.id
+    runner = real_app.config["JOB_RUNNER"]
+    with real_app.app_context():
+        run_id = runner.start_job(db.session.get(Job, job_id)).id
+    entry = _wait_for_status(real_app, run_id)
+    pid = entry.process.pid
+    script = (
+        f"Get-CimInstance Win32_Process -Filter 'ProcessId={pid} or ParentProcessId={pid}' | "
+        "ForEach-Object { \"$($_.Name) $($_.Priority)\" }"
+    )
+    pool = gevent.get_hub().threadpool
+    out = pool.spawn(
+        subprocess.run, ["powershell", "-NoProfile", "-Command", script],
+        capture_output=True, text=True, timeout=60,
+    ).get()
+    with real_app.app_context():
+        runner.stop_job(db.session.get(RunHistory, run_id))
+    rows = dict(line.split() for line in out.stdout.splitlines() if line.strip())
+    # Win32_Process.Priority is the base priority: 6 below normal, 8 normal.
+    assert rows.get("restic.exe") == "6", out.stdout + out.stderr
+    assert rows.get("rclone.exe") == "6", out.stdout + out.stderr

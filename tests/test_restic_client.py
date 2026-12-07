@@ -1,3 +1,4 @@
+import os
 import time
 
 import pytest
@@ -275,3 +276,93 @@ def test_without_fail_fast_retries_are_left_to_restic(client, fake_restic):
     # Ran to its own end, but the cause is still classified.
     assert result.outcome == "failed"
     assert result.problem["kind"] == "refused"
+
+
+# --- Run at low priority ---
+
+
+def test_low_priority_on_windows_uses_below_normal():
+    from app.services import restic_process
+
+    normal = restic_process.popen_kwargs(False, windows=True)
+    low = restic_process.popen_kwargs(True, windows=True)
+    assert not normal["creationflags"] & restic_process.BELOW_NORMAL_PRIORITY_CLASS
+    assert low["creationflags"] & restic_process.BELOW_NORMAL_PRIORITY_CLASS
+    assert low["creationflags"] & ~restic_process.BELOW_NORMAL_PRIORITY_CLASS == normal["creationflags"]
+    assert "preexec_fn" not in low
+
+
+def test_low_priority_on_linux_lowers_cpu_and_io_priority(monkeypatch):
+    from app.services import restic_process
+
+    assert "preexec_fn" not in restic_process.popen_kwargs(False, windows=False, linux=True)
+    kwargs = restic_process.popen_kwargs(True, windows=False, linux=True)
+    assert kwargs["start_new_session"] is True and callable(kwargs["preexec_fn"])
+
+    monkeypatch.setattr(os, "PRIO_PROCESS", 0, raising=False)
+    calls = []
+    lower = restic_process.low_priority_preexec(
+        setpriority=lambda which, who, value: calls.append(("nice", which, who, value)),
+        ioprio=lambda: calls.append(("ioprio",)),
+    )
+    lower()
+    assert calls == [("nice", os.PRIO_PROCESS, 0, 10), ("ioprio",)]
+    # Best-effort class, lowest level.
+    assert restic_process.LOW_IOPRIO == (2 << 13) | 7
+
+
+def test_low_priority_never_stops_a_backup_from_starting(monkeypatch):
+    from app.services import restic_process
+
+    monkeypatch.setattr(os, "PRIO_PROCESS", 0, raising=False)
+
+    def refuse(*args):
+        raise PermissionError("not allowed")
+
+    def broken():
+        raise OSError("no ioprio here")
+
+    restic_process.low_priority_preexec(setpriority=refuse, ioprio=broken)()  # no exception
+
+
+def test_ioprio_syscall_is_known_per_architecture():
+    from app.services import restic_process
+
+    assert restic_process._IOPRIO_SET_SYSCALL["x86_64"] == 251
+    assert restic_process._IOPRIO_SET_SYSCALL["aarch64"] == 30
+    assert restic_process._linux_ioprio_setter("sparc-unknown") is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows priority classes")
+def test_low_priority_process_runs_below_normal_on_windows(tmp_path):
+    import ctypes
+    import sys
+
+    from app.services.restic_process import ChildProcess
+
+    child = ChildProcess([sys.executable, "-c", "import time; time.sleep(5)"], dict(os.environ),
+                         low_priority=True)
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, child.pid)  # QUERY_LIMITED_INFORMATION
+        assert handle
+        kernel32.GetPriorityClass.argtypes = [ctypes.c_void_p]
+        try:
+            assert kernel32.GetPriorityClass(ctypes.c_void_p(handle)) == 0x4000
+        finally:
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
+    finally:
+        child.kill()
+        child.popen.wait(timeout=10)
+        child.release()
+
+
+def test_a_single_line_json_document_is_read_not_crashed_on(app, fake_restic):
+    """restic prints some documents (stats, cat config elsewhere) on one line,
+    with no message_type."""
+    fake_restic.on("stats", stdout=[{"total_size": 10, "compression_ratio": 3.5}])
+    result = app.config["RESTIC_CLIENT"].run(None, ["stats"], timeout=30)
+    assert result.ok
+    assert result.data == {"total_size": 10, "compression_ratio": 3.5}

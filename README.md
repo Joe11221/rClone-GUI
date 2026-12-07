@@ -99,7 +99,10 @@ restic has no API, so restic backups run the `restic` command instead (see
   filter flags (use the exclude field), and flags that would wait for input in a
   background run.
 - **Directory browser.** The folder button next to source and destination walks
-  local paths and remotes through `operations/list`.
+  local paths and remotes through `operations/list`. **New folder** creates a
+  folder inside the one you're viewing, on a local path or a remote. On
+  bucket-based remotes (S3, B2 and the like) an empty folder only appears once
+  something is written into it.
 - **Dry run.** The **Dry run** button on any job runs it with rclone's
   `--dry-run`. Nothing changes; the run's page says what it would have done
   ("It would copy 86 files (2.4 GB) and delete 12 files"). Dry runs show as
@@ -175,18 +178,51 @@ restic has no API, so restic backups run the `restic` command instead (see
   `restic init`. The app never creates a repository on its own. Passwords are
   stored encrypted, with the key in a separate file. See
   [docs/restic-remote.md](docs/restic-remote.md) for a repository on another
-  machine, rest-server and Tailscale.
+  machine, rest-server and Tailscale. The repository page shows the
+  repository's format version, and lets you set a pack size (4 to 128 MiB,
+  restic's default is 16) that backups and prune then use.
 - **restic backup jobs.** Choose **restic backup** at the top of the job form:
   one or more folders, a repository, excludes in restic's syntax, and the same
   schedules, dry run, auto-resume, health, notifications and history as rclone
   jobs. The Running page shows live progress. Files restic couldn't read (for
   example, files another program has locked) don't fail the backup; the job
   shows a `warning` with the count. Bandwidth rules apply too, but restic takes
-  the limit in force when a backup starts and keeps it until it ends.
+  the limit in force when a backup starts and keeps it until it ends. A run's
+  "Added to repository" is what the repository stored after compression, with
+  the size before compression next to it when that's larger. The dashboard's
+  24-hour total counts restic runs the same way.
+- **Advanced restic options.** A collapsed section on the job form:
+  - **Compression** (`--compression`): Automatic (the default), Off, Fastest,
+    Better or Max. Anything but Automatic needs a repository in format version
+    2. The app refuses it for a version 1 repository, which restic would
+    quietly leave uncompressed, and points you to
+    `restic migrate upgrade_repo_v2`.
+  - **How changes are detected**: Normal, Ignore change times
+    (`--ignore-ctime`), or Ignore inode numbers (`--ignore-inode`), for network
+    or FUSE mounts where restic would otherwise re-read every file.
+  - **Files read at once** (`--read-concurrency`, restic's default 2), **Skip
+    files larger than** (`--exclude-larger-than`), and **Skip folders
+    containing** a marker file such as `.nobackup` (`--exclude-if-present`).
+    The folder and the marker file are still backed up, so you can see it was
+    skipped; everything else in it is left out.
+  - Checkboxes: leave out cache folders (`--exclude-caches`, on by default),
+    stay on one file system (not on Windows), skip the snapshot when nothing
+    changed, ignore case in exclude patterns (`--iexclude`), skip online-only
+    cloud files (`--exclude-cloud-files`, Windows only), skip the size scan
+    (`--no-scan`; starts sooner, but the Running page shows no percentage or
+    time left), and run at low priority.
+  - **Run at low priority** runs restic, and any rclone it starts, at nice 10
+    with the lowest best-effort disk priority on Linux. On Windows it uses the
+    below-normal priority class, which affects CPU only. The backup may take
+    longer.
+  - **Extra backup flags** takes any other `restic backup` flag, one per line.
+    The app refuses flags it sets itself or that have a field above, and says
+    which field to use.
 - **Retention and maintenance.** After each backup the app removes the job's
   old snapshots by its retention rules (by default, 7 daily, 4 weekly and 12
-  monthly), and only that job's: each job tags its snapshots with a tag of its
-  own. Prune runs every 30 days, a check every 7 days, and a check that reads a
+  monthly; custom rules can also keep everything from the last N days,
+  `--keep-within`), and only that job's: each job tags its snapshots with a tag
+  of its own. Prune runs every 30 days, a check every 7 days, and a check that reads a
   twelfth of the data every 30 days; you set the intervals per repository.
   Maintenance and backups on the same repository wait for each other. Append-only
   servers are supported: the app then leaves removing and pruning to the server.
@@ -452,6 +488,10 @@ If you ran an earlier build from this repository:
   new Python dependency (`cryptography`), so rebuild the image (`--build`)
   rather than only restarting it. On first use the app creates `restic.key` and
   `restic-cache/` in `./data`.
+- Later restic settings (keep everything from the last N days, a repository's
+  pack size and format version) are new columns too, added on startup. A
+  repository added before them shows its format version after its next **Test
+  connection** (or the next backup to it that uses compression).
 
 The app creates and upgrades its database schema on startup
 (`db.create_all()` plus `_ensure_columns()` in `app/__init__.py`), so you don't

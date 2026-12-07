@@ -116,7 +116,10 @@ def _parse_bandwidth_rules(form):
 # so a validation error on one of them opens it.
 ADVANCED_FIELDS = {"extra_flags"}
 # The same for "Advanced restic options".
-RESTIC_ADVANCED_FIELDS = {"restic_flags"}
+RESTIC_ADVANCED_FIELDS = {
+    "restic_flags", "compression", "read_concurrency", "exclude_larger_than",
+    "exclude_if_present", "change_detection",
+}
 ENGINES = ("rclone", "restic")
 
 _TEXT_FIELDS = (
@@ -149,6 +152,7 @@ def _restic_values(job=None, form=None):
             "restic_flags": form.get("restic_flags", ""),
             "restic_excludes": form.get("restic_excludes", ""),
             **options,
+            **{key: form.get(key, "") for key in Job.RESTIC_SETTING_DEFAULTS},
         }
     if job is not None and job.is_restic:
         retention = {name: getattr(job, name) for name in Job.RETENTION_FIELDS}
@@ -159,7 +163,7 @@ def _restic_values(job=None, form=None):
             **{name: "" if value is None else value for name, value in retention.items()},
             "restic_flags": restic_jobs.format_flags(job.get_restic_flags()),
             "restic_excludes": "\n".join(job.get_excludes()),
-            **job.get_restic_options(),
+            **_setting_texts(job.get_restic_options()),
         }
     return {
         "source_paths": [""],
@@ -169,7 +173,16 @@ def _restic_values(job=None, form=None):
         "restic_flags": "",
         "restic_excludes": "",
         **Job.RESTIC_OPTION_DEFAULTS,
+        **_setting_texts(Job.RESTIC_SETTING_DEFAULTS),
     }
+
+
+def _setting_texts(options):
+    """Saved restic options as the form shows them (lists as lines)."""
+    values = dict(options)
+    values["exclude_if_present"] = "\n".join(options.get("exclude_if_present") or [])
+    values["read_concurrency"] = options.get("read_concurrency") or ""
+    return values
 
 
 def _form_values(job=None, form=None):
@@ -256,6 +269,10 @@ def _render_form(job, values, errors=None, rules=None, status=200):
         repositories=Repository.query.order_by(Repository.name).all(),
         retention_labels=restic_jobs.RETENTION_LABELS,
         retention_text=restic_jobs.describe_retention,
+        compression_modes=restic_jobs.COMPRESSION_MODES,
+        compression_help=restic_jobs.COMPRESSION_HELP,
+        change_detection=restic_jobs.CHANGE_DETECTION,
+        change_detection_help=restic_jobs.CHANGE_DETECTION_HELP,
         bandwidth_rules=rules,
         schedule_tz=str(timezone) if timezone else "the server's local time",
         **_browser_context(),
@@ -363,6 +380,15 @@ def _parse_restic(form, job):
     options = {key: key in form for key in Job.RESTIC_OPTION_DEFAULTS}
     if os.name == "nt":
         options["one_file_system"] = False  # restic doesn't support it on Windows
+    else:
+        options["exclude_cloud_files"] = False  # Windows only
+    settings, setting_errors = restic_jobs.parse_backup_settings(form)
+    errors.update(setting_errors)
+    if "compression" not in errors:
+        refusal = restic_jobs.compression_refusal(settings["compression"], repo)
+        if refusal:
+            errors["compression"] = refusal
+    options.update(settings)
     values["options"] = options
     values["excludes"] = [
         p.strip() for p in form.get("restic_excludes", "").split("\n") if p.strip()
@@ -570,6 +596,34 @@ def dry_run_job(job_id):
     return redirect(url_for("ops.running"))
 
 
+_NO_REMOTE = re.compile(r"didn't find section in config file(?: \(\"([^\"]*)\"\))?", re.I)
+_BAD_PATH = re.compile(
+    r"config name needs a trailing|not a valid|invalid (remote|path|name)|couldn't parse|"
+    r"failed to parse|unknown backend|didn't find backend",
+    re.I,
+)
+
+
+def _rclone_problem(exc):
+    """(message, status) for an rclone error while browsing or creating."""
+    import requests
+
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        return "rclone isn't reachable. Check that it's running, then try again.", 503
+    text = str(exc)
+    missing_remote = _NO_REMOTE.search(text)
+    if missing_remote:
+        name = missing_remote.group(1)
+        return (f"There's no rclone remote called “{name}”." if name
+                else "There's no rclone remote with that name."), 400
+    if _BAD_PATH.search(text):
+        return (
+            "rclone can't open this path. Use a remote and a folder, such as "
+            "gdrive:Backups, or a folder on this machine."
+        ), 400
+    return f"rclone couldn't open this folder: {text}", 502
+
+
 @jobs_bp.route("/api/browse")
 def browse_dirs():
     """Return subdirectories of a local or remote path via rclone."""
@@ -595,7 +649,96 @@ def browse_dirs():
         # picker then opens the nearest folder that exists.
         if _MISSING_DIR.search(str(e)):
             return jsonify({"error": "This folder doesn't exist.", "missing": True}), 404
-        return jsonify({"error": str(e)}), 500
+        message, status = _rclone_problem(e)
+        return jsonify({"error": message}), status
+
+
+# Names Windows reserves for devices, with or without an extension.
+_RESERVED_NAMES = re.compile(r"^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$", re.I)
+_BAD_NAME_CHARS = set('/\\<>:"|?*')
+MAX_FOLDER_NAME = 255
+
+
+def folder_name_problem(name):
+    """Why ``name`` can't be a new folder's name, or None.
+
+    Strict on every platform: a folder made on a remote may later be
+    restored to, or synced with, a Windows PC.
+    """
+    if not name:
+        return "Enter a name for the folder."
+    if len(name) > MAX_FOLDER_NAME:
+        return f"Keep the name under {MAX_FOLDER_NAME} characters."
+    if name in (".", ".."):
+        return "Choose another name: . and .. aren't folder names."
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return "The name can't contain control characters."
+    if "/" in name or "\\" in name:
+        return "The name can't contain / or \\. Create one folder at a time."
+    bad = sorted(set(name) & (_BAD_NAME_CHARS - {"/", "\\"}))
+    if bad:
+        return (
+            "The name can't contain " + " ".join(bad)
+            + ". Windows doesn't allow these characters in folder names."
+        )
+    if name != name.rstrip(" ."):
+        return "The name can't end with a space or a dot."
+    if name != name.lstrip(" "):
+        return "The name can't start with a space."
+    if _RESERVED_NAMES.match(name):
+        return f"{name} is a name Windows reserves. Choose another."
+    return None
+
+
+@jobs_bp.route("/api/mkdir", methods=["POST"])
+def make_dir():
+    """Create a folder inside the one the picker shows, through rclone."""
+    data = request.get_json(silent=True) or request.form
+    path = (data.get("path") or "").strip()
+    name = data.get("name") or ""
+    if not path:
+        return jsonify({"error": "Open a folder first."}), 400
+    problem = folder_name_problem(name)
+    if problem:
+        return jsonify({"error": problem}), 400
+
+    rclone = current_app.config.get("RCLONE_CLIENT")
+    if not rclone:
+        return jsonify({"error": "rclone not available"}), 503
+    fs, remote = _split_browse_path(path)
+    # A remote's fs is "name:"; a local one is a folder path ending in "/".
+    is_local = not fs.endswith(":")
+    try:
+        listed = rclone.list_dirs(fs, remote).get("list", [])
+    except Exception as e:
+        if _MISSING_DIR.search(str(e)):
+            return jsonify({"error": "The folder being viewed doesn't exist any more."}), 404
+        message, status = _rclone_problem(e)
+        return jsonify({"error": message}), status
+    names = [item.get("Name") or item.get("Path", "") for item in listed]
+    windows_local = is_local and os.name == "nt"
+    match = next(
+        (n for n in names if (n.lower() == name.lower() if windows_local else n == name)),
+        None,
+    )
+    if match is not None:
+        return jsonify({"exists": True, "name": match})
+
+    target = f"{remote.rstrip('/')}/{name}" if remote else name
+    try:
+        rclone.mkdir(fs, target)
+    except Exception as e:
+        message, status = _rclone_problem(e)
+        return jsonify({"error": f"The folder couldn't be created. {message}"}), status
+
+    bucket_based = False
+    if not is_local:
+        try:
+            info = rclone.fsinfo(fs)
+            bucket_based = bool((info.get("Features") or {}).get("BucketBased"))
+        except Exception:
+            bucket_based = False
+    return jsonify({"created": True, "name": name, "bucket_based": bucket_based}), 201
 
 
 @jobs_bp.route("/<int:job_id>/delete", methods=["POST"])

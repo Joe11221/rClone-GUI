@@ -149,6 +149,9 @@ def forget_args(job):
         value = getattr(job, name, None)
         if value:
             keep += [flag, str(int(value))]
+    within = getattr(job, "keep_within_days", None)
+    if within:
+        keep += ["--keep-within", f"{int(within)}d"]
     if not keep:
         return None
     return ["--tag", tag, "--group-by", "", *keep]
@@ -863,9 +866,11 @@ class Maintenance:
 
     def _prune(self, task, repo, target):
         max_unused = repo.prune_max_unused or "10%"
-        result = self._client().run(
-            target, ["prune"], ["--max-unused", max_unused], retry_lock=True
-        )
+        args = ["--max-unused", max_unused]
+        if repo.pack_size_mib:
+            # Repacked data goes into packs of the repository's chosen size.
+            args += ["--pack-size", str(repo.pack_size_mib)]
+        result = self._client().run(target, ["prune"], args, retry_lock=True)
         summary = prune_summary(result.messages)
         summary["max_unused"] = max_unused
         if result.ok:

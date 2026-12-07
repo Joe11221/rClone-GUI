@@ -65,10 +65,12 @@ class Job(db.Model):
     keep_weekly = db.Column(db.Integer, nullable=True)
     keep_monthly = db.Column(db.Integer, nullable=True)
     keep_yearly = db.Column(db.Integer, nullable=True)
+    # Keep every snapshot from the last N days (restic's --keep-within Nd).
+    keep_within_days = db.Column(db.Integer, nullable=True)
     # JSON list of extra ``restic backup`` arguments, one flag per entry.
     restic_flags = db.Column(db.Text, nullable=True)
-    # JSON object of the backup checkboxes: exclude_caches, one_file_system,
-    # skip_if_unchanged.
+    # JSON object of the backup options: the checkboxes in
+    # RESTIC_OPTION_DEFAULTS and the values in RESTIC_SETTING_DEFAULTS.
     restic_options = db.Column(db.Text, nullable=True)
 
     repository = db.relationship("Repository", backref="jobs")
@@ -121,23 +123,46 @@ class Job(db.Model):
         "exclude_caches": True,
         "one_file_system": False,
         "skip_if_unchanged": False,
+        "iexclude": False,
+        "exclude_cloud_files": False,
+        "no_scan": False,
+        "low_priority": False,
+    }
+    # Backup settings that aren't on/off. None or "" leaves restic's default.
+    RESTIC_SETTING_DEFAULTS = {
+        "compression": "auto",
+        "read_concurrency": None,
+        "exclude_larger_than": "",
+        "exclude_if_present": [],
+        "change_detection": "normal",
     }
 
     def get_restic_options(self):
+        """The checkboxes (bools) and settings, defaults filled in."""
         try:
             saved = json.loads(self.restic_options or "{}")
         except ValueError:
             saved = {}
         if not isinstance(saved, dict):
             saved = {}
-        return {
+        options = {
             key: bool(saved.get(key, default))
             for key, default in self.RESTIC_OPTION_DEFAULTS.items()
         }
+        for key, default in self.RESTIC_SETTING_DEFAULTS.items():
+            value = saved.get(key, default)
+            if isinstance(default, list):
+                value = [str(v) for v in value] if isinstance(value, list) else []
+            elif key == "read_concurrency":
+                value = value if isinstance(value, int) and not isinstance(value, bool) else None
+            else:
+                value = value if isinstance(value, str) and value else default
+            options[key] = value
+        return options
 
     RETENTION_FIELDS = (
         "keep_last", "keep_hourly", "keep_daily",
-        "keep_weekly", "keep_monthly", "keep_yearly",
+        "keep_weekly", "keep_monthly", "keep_yearly", "keep_within_days",
     )
 
     def get_retention(self):
@@ -455,6 +480,11 @@ class Repository(db.Model):
     status_detail = db.Column(db.Text, nullable=True)
     # From "restic cat config"; tells a different repo at the same address apart.
     restic_repo_id = db.Column(db.String(64), nullable=True)
+    # The repository format version from "restic cat config" (1 or 2), once
+    # known. Version 1 can't compress.
+    format_version = db.Column(db.Integer, nullable=True)
+    # restic's --pack-size in MiB for backup and prune; None is restic's default.
+    pack_size_mib = db.Column(db.Integer, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     updated_at = db.Column(
         db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow

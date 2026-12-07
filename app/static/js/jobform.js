@@ -166,14 +166,42 @@
     }
 
     const repoSelect = $('repository_id');
+    const compression = $('compression');
+
+    // A format version 1 repository can't compress; the server refuses it too.
+    function refreshCompressionNote() {
+        const note = $('compression-v1-note');
+        if (!note || !repoSelect || !compression) return;
+        const option = repoSelect.selectedOptions[0];
+        const v1 = Boolean(option && option.dataset.formatVersion === '1');
+        note.hidden = !(v1 && compression.value !== 'auto');
+    }
+
     if (repoSelect) {
         repoSelect.addEventListener('change', () => {
             const original = repoSelect.dataset.original;
             $('repo-change-warning').hidden = !original || repoSelect.value === original;
             const option = repoSelect.selectedOptions[0];
             $('append-only-note').hidden = !(option && option.dataset.appendOnly);
+            refreshCompressionNote();
         });
     }
+    if (compression) compression.addEventListener('change', refreshCompressionNote);
+    refreshCompressionNote();
+
+    // A select's choices keep short names; what the chosen one trades is
+    // written under it.
+    form.querySelectorAll('[data-option-help]').forEach(help => {
+        const select = $(help.dataset.optionHelp);
+        if (!select) return;
+        const update = () => {
+            const option = select.selectedOptions[0];
+            help.textContent = option ? option.dataset.help || '' : '';
+            const normalOnly = help.parentElement.querySelector('[data-normal-only]');
+            if (normalOnly) normalOnly.hidden = select.value !== 'normal';
+        };
+        select.addEventListener('change', update);
+    });
 
     form.querySelectorAll('input[name="keep_preset"]').forEach(input => {
         input.addEventListener('change', () => {

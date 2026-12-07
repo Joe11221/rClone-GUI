@@ -201,6 +201,25 @@ def test_forget_args_are_scoped_to_the_job_tag():
     assert maintenance.forget_args(Job(snapshot_tag="", keep_daily=7)) is None  # never untagged
 
 
+def test_forget_args_keep_within_works_alone_and_with_counts():
+    alone = Job(snapshot_tag="rcgui-abc123", keep_within_days=30)
+    assert maintenance.forget_args(alone) == [
+        "--tag", "rcgui-abc123", "--group-by", "", "--keep-within", "30d",
+    ]
+    both = Job(snapshot_tag="rcgui-abc123", keep_daily=7, keep_within_days=3)
+    assert maintenance.forget_args(both)[-4:] == ["--keep-daily", "7", "--keep-within", "3d"]
+
+
+def test_prune_uses_the_repository_pack_size(app, restic, tmp_path):
+    restic.on("prune", stdout=[PRUNE_SUMMARY])
+    repo_id = add_repo(app, tmp_path / "repo", pack_size_mib=64)
+    with app.app_context():
+        assert upkeep(app).start(repo_id, "prune", manual=True) is not None
+    assert upkeep(app).wait_idle(timeout=30)
+    argv = [c["argv"] for c in restic.calls() if c["argv"][0] == "prune"][-1]
+    assert argv[argv.index("--pack-size") + 1] == "64"
+
+
 def test_successful_backup_runs_a_scoped_forget(app, restic, folders, tmp_path):
     restic.on("backup", stdout=[summary()])
     restic.on("forget", stdout_raw=forget_doc(kept=3, removed=2) + "\n")

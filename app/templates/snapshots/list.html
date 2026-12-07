@@ -99,7 +99,12 @@
                             <td class="text-end text-nowrap" data-label="New / changed files">
                                 {% if s.files_new is not none %}{{ '{:,}'.format(s.files_new) }} / {{ '{:,}'.format(s.files_changed or 0) }}{% else %}--{% endif %}
                             </td>
-                            <td class="text-end text-nowrap" data-label="Data added">{{ s.data_added|fmt_bytes if s.data_added is not none else '--' }}</td>
+                            <td class="text-end text-nowrap" data-label="Data added">
+                                {{ s.data_added|fmt_bytes if s.data_added is not none else '--' }}
+                                {%- if s.data_added is not none and s.data_added_raw and s.data_added_raw > s.data_added * 1.05 + 1024 %}
+                                <span class="d-block small text-body-secondary">{{ s.data_added_raw|fmt_bytes }} before compression</span>
+                                {%- endif %}
+                            </td>
                             <td class="font-monospace" data-label="ID">{{ s.short_id }}</td>
                             <td class="text-end">
                                 <a class="btn btn-sm btn-outline-primary text-nowrap"

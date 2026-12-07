@@ -26,6 +26,7 @@ browseModalEl.addEventListener('hidden.bs.modal', () => {
     const target = browseReturnFocus || (browseTarget && document.getElementById(browseTarget));
     if (target && target.offsetParent !== null && typeof target.focus === 'function') target.focus();
     browseReturnFocus = null;
+    closeNewFolder(false);
 });
 
 function escapeHtml(str) {
@@ -94,9 +95,16 @@ function showStartPicker() {
 
 // `options.missing`: the path first asked for. If `path` doesn't exist, try
 // its parent instead, and say why the picker shows another folder.
+// `options.status`: a message to show once the folder has loaded.
+// `options.created`: the folder was just made, so a bucket-based remote that
+// doesn't list it yet shows it as empty instead of missing.
 function fetchDirs(path, options) {
     const missing = options && options.missing;
+    const created = options && options.created;
+    const status = (options && options.status) || '';
     currentBrowsePath = path;
+    closeNewFolder(false);
+    setBrowseStatus('');
     document.getElementById('browse-start').style.display = 'none';
     document.getElementById('browse-nav').style.display = '';
     document.getElementById('browse-path').textContent = nativePath(path);
@@ -107,6 +115,11 @@ function fetchDirs(path, options) {
     fetch('/jobs/api/browse?path=' + encodeURIComponent(path))
         .then(r => r.json())
         .then(data => {
+            if (data.missing && created) {
+                renderDirs([]);
+                setBrowseStatus(status);
+                return;
+            }
             if (data.missing && missing) {
                 const { root, parts } = splitPath(path);
                 if (!parts.length) {
@@ -123,6 +136,7 @@ function fetchDirs(path, options) {
                 return;
             }
             renderDirs(data.dirs);
+            setBrowseStatus(status);
             if (missing && missing !== path) {
                 const note = document.createElement('div');
                 note.className = 'text-muted small p-2';
@@ -205,4 +219,115 @@ function selectCurrent() {
         field.dispatchEvent(new Event('input', { bubbles: true }));
     }
     bootstrap.Modal.getInstance(document.getElementById('browseModal')).hide();
+}
+
+// --- New folder: made inside the folder being viewed, then opened ---
+
+const newFolderBtn = document.getElementById('browse-new-btn');
+const newFolderBox = document.getElementById('browse-new-folder');
+const newFolderName = document.getElementById('browse-new-name');
+const newFolderError = document.getElementById('browse-new-error');
+const newFolderCreate = document.getElementById('browse-new-create');
+
+function setBrowseStatus(text) {
+    const el = document.getElementById('browse-status');
+    if (el) el.textContent = text;
+}
+
+function setNewFolderError(text) {
+    newFolderError.textContent = text;
+    newFolderName.classList.toggle('is-invalid', Boolean(text));
+    if (text) newFolderName.setAttribute('aria-invalid', 'true');
+    else newFolderName.removeAttribute('aria-invalid');
+}
+
+// While the name field is open its own Cancel is the only one: the picker's
+// footer Cancel would close everything.
+function setFooterCancel(shown) {
+    const cancel = document.getElementById('browse-cancel-btn');
+    if (cancel) cancel.hidden = !shown;
+}
+
+function openNewFolder() {
+    if (!currentBrowsePath) return;
+    newFolderBox.hidden = false;
+    setFooterCancel(false);
+    newFolderBtn.setAttribute('aria-expanded', 'true');
+    newFolderName.value = '';
+    setNewFolderError('');
+    setBrowseStatus('');
+    newFolderName.focus();
+}
+
+// `refocus`: return focus to the New folder button (Cancel, Escape).
+function closeNewFolder(refocus) {
+    if (!newFolderBox || newFolderBox.hidden) return;
+    newFolderBox.hidden = true;
+    setFooterCancel(true);
+    newFolderBtn.setAttribute('aria-expanded', 'false');
+    setNewFolderError('');
+    newFolderCreate.disabled = false;
+    if (refocus) newFolderBtn.focus();
+}
+
+function createFolder() {
+    const name = newFolderName.value;
+    const parent = currentBrowsePath;
+    if (!parent) return;
+    if (!name.trim()) {
+        setNewFolderError('Enter a name for the folder.');
+        newFolderName.focus();
+        return;
+    }
+    newFolderCreate.disabled = true;
+    fetch('/jobs/api/mkdir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: parent, name }),
+    })
+        .then(r => r.json().catch(() => ({ error: 'The folder couldn\'t be created.' })))
+        .then(data => {
+            newFolderCreate.disabled = false;
+            if (data.error) {
+                setNewFolderError(data.error);
+                newFolderName.focus();
+                return;
+            }
+            const { root, parts } = splitPath(parent);
+            const opened = root + [...parts, data.name].join('/');
+            const quoted = '“' + data.name + '”';
+            let message = data.exists
+                ? quoted + " already exists. It's open now."
+                : 'Created ' + quoted + ". It's open now.";
+            if (data.bucket_based) {
+                message += ' On this remote, an empty folder only appears once something is written into it.';
+            }
+            newFolderBtn.focus();
+            fetchDirs(opened, { status: message, created: !data.exists });
+        })
+        .catch(err => {
+            newFolderCreate.disabled = false;
+            setNewFolderError('Request failed: ' + String(err));
+        });
+}
+
+if (newFolderBtn && newFolderBox) {
+    newFolderBtn.addEventListener('click', () => {
+        if (newFolderBox.hidden) openNewFolder();
+        else closeNewFolder(true);
+    });
+    document.getElementById('browse-new-cancel').addEventListener('click', () => closeNewFolder(true));
+    newFolderCreate.addEventListener('click', createFolder);
+    newFolderName.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            createFolder();
+        } else if (event.key === 'Escape') {
+            // Close the name field, not the whole picker.
+            event.preventDefault();
+            event.stopPropagation();
+            closeNewFolder(true);
+        }
+    });
+    newFolderName.addEventListener('input', () => setNewFolderError(''));
 }

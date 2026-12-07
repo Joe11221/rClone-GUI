@@ -25,13 +25,125 @@
             </label>
         </div>
         {% endif %}
-        <div class="form-check mb-3">
+        <div class="form-check mb-2">
             <input type="checkbox" class="form-check-input" id="skip_if_unchanged" name="skip_if_unchanged"
                    data-default-checked="0" {{ 'checked' if f.skip_if_unchanged }}>
             <label class="form-check-label" for="skip_if_unchanged">
                 Skip the snapshot when nothing changed
                 <small class="text-muted d-block">The run still counts as a success (<code>--skip-if-unchanged</code>).</small>
             </label>
+        </div>
+        <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="iexclude" name="iexclude"
+                   data-default-checked="0" {{ 'checked' if f.iexclude }}>
+            <label class="form-check-label" for="iexclude">
+                Ignore case in Leave out patterns
+                <small class="text-muted d-block"><code>*.TMP</code> also matches <code>a.tmp</code> (<code>--iexclude</code>).</small>
+            </label>
+        </div>
+        {% if is_windows %}
+        <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="exclude_cloud_files" name="exclude_cloud_files"
+                   data-default-checked="0" {{ 'checked' if f.exclude_cloud_files }}>
+            <label class="form-check-label" for="exclude_cloud_files">
+                Skip online-only cloud files
+                <small class="text-muted d-block">OneDrive and similar files that aren't downloaded to this PC are left out instead of downloaded (<code>--exclude-cloud-files</code>).</small>
+            </label>
+        </div>
+        {% endif %}
+        <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="no_scan" name="no_scan"
+                   data-default-checked="0" {{ 'checked' if f.no_scan }}>
+            <label class="form-check-label" for="no_scan">
+                Skip the size scan
+                <small class="text-muted d-block">Starts reading sooner, but the Running page can't show a percentage or time left (<code>--no-scan</code>).</small>
+            </label>
+        </div>
+        <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="low_priority" name="low_priority"
+                   data-default-checked="0" {{ 'checked' if f.low_priority }}>
+            <label class="form-check-label" for="low_priority">
+                Run at low priority
+                <small class="text-muted d-block">The backup gives way to other programs, so it can take longer.
+                    {%- if is_windows %} Uses Windows' below-normal priority.{% else %} Lowers CPU and disk priority.{% endif %}</small>
+            </label>
+        </div>
+
+        <div class="row g-3 mb-3">
+            <div class="col-md-6">
+                <label for="compression" class="form-label">Compression</label>
+                <select class="form-select{{ ' is-invalid' if errors.get('compression') }}" id="compression" name="compression"
+                        data-default="auto"
+                        aria-describedby="compression_help{{ ' compression-error' if errors.get('compression') }}"
+                        {% if errors.get('compression') %}aria-invalid="true"{% endif %}>
+                    {% for mode, text in compression_modes.items() %}
+                    <option value="{{ mode }}" data-help="{{ compression_help[mode] }}" {{ 'selected' if (f.compression or 'auto') == mode }}>{{ text }}</option>
+                    {% endfor %}
+                </select>
+                {{ field_errors('compression') }}
+                <div class="form-text" id="compression_help">
+                    <span data-option-help="compression">{{ compression_help.get(f.compression or 'auto', compression_help['auto']) }}</span>
+                    Needs a repository in format version 2, which restic 0.14 and later create (<code>--compression</code>).
+                </div>
+                <div class="alert alert-warning py-2 small mt-2 mb-0" id="compression-v1-note" role="status" hidden>
+                    <i class="bi bi-exclamation-triangle me-1" aria-hidden="true"></i>
+                    This repository uses format version 1, which can't compress. Only Automatic can be saved.
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label for="change_detection" class="form-label">How changes are detected</label>
+                <select class="form-select{{ ' is-invalid' if errors.get('change_detection') }}" id="change_detection" name="change_detection"
+                        data-default="normal" aria-describedby="change_detection_help">
+                    {% for mode, text in change_detection.items() %}
+                    <option value="{{ mode }}" data-help="{{ change_detection_help[mode] }}" {{ 'selected' if (f.change_detection or 'normal') == mode }}>{{ text }}</option>
+                    {% endfor %}
+                </select>
+                {{ field_errors('change_detection') }}
+                <div class="form-text" id="change_detection_help">
+                    <span data-option-help="change_detection">{{ change_detection_help.get(f.change_detection or 'normal', change_detection_help['normal']) }}</span>
+                    <span data-normal-only {% if (f.change_detection or 'normal') != 'normal' %}hidden{% endif %}>If restic re-reads every file on a network or FUSE mount, choose Ignore inode numbers.</span>
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label for="read_concurrency" class="form-label">Files read at once</label>
+                <input type="number" class="form-control{{ ' is-invalid' if errors.get('read_concurrency') }}"
+                       id="read_concurrency" name="read_concurrency" value="{{ f.read_concurrency }}"
+                       min="1" max="64" placeholder="2" data-default=""
+                       aria-describedby="read_concurrency_help{{ ' read_concurrency-error' if errors.get('read_concurrency') }}"
+                       {% if errors.get('read_concurrency') %}aria-invalid="true"{% endif %}>
+                {{ field_errors('read_concurrency') }}
+                <div class="form-text" id="read_concurrency_help">
+                    Empty uses restic's 2. Raise it for SSD or NVMe drives (<code>--read-concurrency</code>).
+                </div>
+            </div>
+            <div class="col-md-6">
+                <label for="exclude_larger_than" class="form-label">Skip files larger than</label>
+                <input type="text" class="form-control font-monospace{{ ' is-invalid' if errors.get('exclude_larger_than') }}"
+                       id="exclude_larger_than" name="exclude_larger_than" value="{{ f.exclude_larger_than }}"
+                       placeholder="e.g., 2G" data-default="" spellcheck="false" autocapitalize="off" autocomplete="off"
+                       aria-describedby="exclude_larger_than_help{{ ' exclude_larger_than-error' if errors.get('exclude_larger_than') }}"
+                       {% if errors.get('exclude_larger_than') %}aria-invalid="true"{% endif %}>
+                {{ field_errors('exclude_larger_than') }}
+                <div class="form-text" id="exclude_larger_than_help">
+                    A size with k, m, g or t, such as 500M. Empty backs up every size (<code>--exclude-larger-than</code>).
+                </div>
+            </div>
+        </div>
+
+        <div class="mb-3">
+            <label for="exclude_if_present" class="form-label">Skip folders containing</label>
+            <textarea class="form-control font-monospace{{ ' is-invalid' if errors.get('exclude_if_present') }}"
+                      id="exclude_if_present" name="exclude_if_present" rows="2" data-default=""
+                      spellcheck="false" autocapitalize="off" autocomplete="off"
+                      aria-describedby="exclude_if_present_help{{ ' exclude_if_present-error' if errors.get('exclude_if_present') }}"
+                      {% if errors.get('exclude_if_present') %}aria-invalid="true"{% endif %}
+                      placeholder="One file name per line, e.g.:&#10;.nobackup">{{ f.exclude_if_present }}</textarea>
+            {{ field_errors('exclude_if_present') }}
+            <div class="form-text" id="exclude_if_present_help">
+                When a folder holds a file with one of these names, everything else in that folder is left out;
+                the folder and that file are still backed up, so you can see it was skipped. Names only, not paths
+                (<code>--exclude-if-present</code>).
+            </div>
         </div>
 
         <div class="mb-0">
@@ -41,11 +153,12 @@
                       spellcheck="false" autocapitalize="off" autocomplete="off"
                       aria-describedby="restic_flags_help{{ ' restic_flags-error' if errors.get('restic_flags') }}"
                       {% if errors.get('restic_flags') %}aria-invalid="true"{% endif %}
-                      placeholder="One flag per line, e.g.:&#10;--exclude-larger-than 2G&#10;--read-concurrency 4">{{ f.restic_flags }}</textarea>
+                      placeholder="One flag per line, e.g.:&#10;--exclude-file excludes.txt&#10;--verbose">{{ f.restic_flags }}</textarea>
             {{ field_errors('restic_flags') }}
             <div class="form-text" id="restic_flags_help">
                 One <code>restic backup</code> flag per line, written as on the command line.
-                The repository, password, host, tags and speed limit are set by the app and can't be added here.
+                The repository, password, host, tags and speed limit are set by the app, and the settings above
+                have their own fields, so they can't be added here.
             </div>
         </div>
 

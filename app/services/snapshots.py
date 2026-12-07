@@ -214,7 +214,13 @@ def parse_snapshot(raw):
         "windows": windows,
         "files_new": summary.get("files_new"),
         "files_changed": summary.get("files_changed"),
-        "data_added": summary.get("data_added"),
+        # Stored size (after compression) when restic recorded it.
+        "data_added": (
+            summary.get("data_added_packed")
+            if summary.get("data_added_packed") is not None
+            else summary.get("data_added")
+        ),
+        "data_added_raw": summary.get("data_added"),
         "total_files": summary.get("total_files_processed"),
         "total_bytes": summary.get("total_bytes_processed"),
     }

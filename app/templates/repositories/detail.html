@@ -33,6 +33,17 @@
                         <td class="font-monospace">{{ repo.restic_repo_id[:12] if repo.restic_repo_id else '--' }}</td>
                     </tr>
                     <tr>
+                        <th scope="row" class="text-muted fw-normal">Format version</th>
+                        <td>
+                            {% if repo.format_version %}{{ repo.format_version }}{% if repo.format_version == 1 %} <span class="small text-body-secondary">(can't compress; <code>restic migrate upgrade_repo_v2</code> upgrades it)</span>{% endif %}
+                            {% else %}<span class="text-muted">Not known yet. Test connection reads it.</span>{% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row" class="text-muted fw-normal">Pack size</th>
+                        <td>{% if repo.pack_size_mib %}{{ repo.pack_size_mib }} MiB{% else %}<span class="text-muted">restic's default (16 MiB)</span>{% endif %}</td>
+                    </tr>
+                    <tr>
                         <th scope="row" class="text-muted fw-normal">Last backup</th>
                         <td>{{ last_backup|time_ago }}</td>
                     </tr>
@@ -128,6 +139,17 @@
                            maxlength="100" required>
                 </div>
                 {% include "repositories/_location_fields.html" %}
+                <div class="mt-3">
+                    <label for="pack_size_mib" class="form-label">Pack size (MiB)</label>
+                    <input type="number" class="form-control" id="pack_size_mib" name="pack_size_mib"
+                           value="{{ values.pack_size_mib }}" min="4" max="128" placeholder="restic's default"
+                           aria-describedby="pack-size-help" style="max-width: 12rem">
+                    <div class="form-text" id="pack-size-help">
+                        The size of the files restic writes, used by backups and prune. Bigger packs mean fewer
+                        files on the remote, which some cloud storage handles better. 4 to 128; empty uses
+                        restic's default (16).
+                    </div>
+                </div>
                 <div class="form-text mt-3">
                     Moved the repository, for example to another machine? Change its location here.
                     The new location is opened before it's saved, and the app warns you if it holds a different repository.

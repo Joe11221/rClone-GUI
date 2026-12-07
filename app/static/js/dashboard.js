@@ -26,6 +26,15 @@ function setProgress(bar, pct) {
     bar.setAttribute('aria-valuenow', pct);
 }
 
+// No total to measure against (a restic backup without its size scan): a
+// full, moving bar with no number.
+function setIndeterminate(bar, label) {
+    bar.style.width = '100%';
+    bar.textContent = '';
+    bar.removeAttribute('aria-valuenow');
+    if (label) bar.setAttribute('aria-valuetext', label);
+}
+
 // Re-fetch this page and swap in the server-rendered sections, so a run that
 // starts or finishes while the page is open shows up without a manual reload.
 let pendingCardRefresh = false;
@@ -88,9 +97,11 @@ const RESTIC_STAGE_TEXT = {
     opening: 'Opening the repository…',
     finishing: 'Finishing: uploading the remaining data and saving the snapshot…',
 };
+const NO_SCAN_TEXT = "The size scan is skipped for this job, so there's no percentage or time left.";
 
 function showResticStage(item, stats) {
-    const text = stats.notice || RESTIC_STAGE_TEXT[stats.stage] || '';
+    const text = stats.notice || RESTIC_STAGE_TEXT[stats.stage] ||
+        (stats.noScan && stats.stage === 'running' ? NO_SCAN_TEXT : '');
     const stageEl = item.querySelector('.restic-stage');
     if (stageEl) {
         if (stageEl.textContent !== text) stageEl.textContent = text;
@@ -244,7 +255,10 @@ window.addEventListener('rclone-stats', function(e) {
         if (errorsCol) errorsCol.textContent = errors;
         if (etaCol) etaCol.textContent = formatETA(stats.eta);
 
-        if (totalBytes > 0) {
+        if (restic && stats.noScan) {
+            const progressBar = item.querySelector('.progress-bar');
+            if (progressBar) setIndeterminate(progressBar, 'Size not measured');
+        } else if (totalBytes > 0) {
             const overallPct = Math.min(100, Math.round((bytes / totalBytes) * 100));
             if (overallPct > (prev.pct || 0)) prev.pct = overallPct;
             const displayPct = Math.max(overallPct, prev.pct || 0);
