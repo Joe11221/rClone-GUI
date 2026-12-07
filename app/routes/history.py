@@ -55,6 +55,21 @@ def list_history():
 def detail(run_id):
     run = RunHistory.query.get_or_404(run_id)
     error_count = RunError.query.filter_by(run_id=run.id).count()
+    forget = None
+    snapshot_kept = None  # True / False when known: is the snapshot still there?
+    if run.is_restic:
+        from flask import current_app
+
+        from app.services import maintenance
+
+        forget = maintenance.forget_result(maintenance.forget_for_run(run))
+        repo = run.job.repository if run.job is not None else None
+        restic = current_app.config["RESTIC_CLIENT"].status()
+        if run.snapshot_id and repo is not None and restic["ok"]:
+            known = current_app.config["SNAPSHOTS"].known_ids(repo)
+            if known is not None:
+                snapshot_kept = run.snapshot_id in known
     return render_template(
-        "history/detail.html", run=run, error_count=error_count
+        "history/detail.html", run=run, error_count=error_count, forget=forget,
+        snapshot_kept=snapshot_kept,
     )

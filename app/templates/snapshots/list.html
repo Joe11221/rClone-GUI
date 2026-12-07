@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}{{ 'Snapshots of ' ~ job.name if job else 'All snapshots in ' ~ repo.name }} - rClone GUI{% endblock %}
+
+{% block content %}
+<div class="row justify-content-center">
+    <div class="col-xl-10">
+        {% if job %}
+        <p class="mb-2"><a href="{{ url_for('jobs.list_jobs') }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> Jobs</a></p>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <h1 class="h4 mb-0"><i class="bi bi-camera" aria-hidden="true"></i> Snapshots of {{ job.name }}</h1>
+            <a href="{{ url_for('jobs.edit_job', job_id=job.id) }}" class="btn btn-outline-secondary">
+                <i class="bi bi-pencil" aria-hidden="true"></i> Edit job
+            </a>
+        </div>
+        {% else %}
+        <p class="mb-2"><a href="{{ url_for('repositories.detail', repo_id=repo.id) }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> {{ repo.name }}</a></p>
+        <h1 class="h4 mb-3"><i class="bi bi-camera" aria-hidden="true"></i> All snapshots in {{ repo.name }}</h1>
+        <p class="text-body-secondary">
+            Every snapshot in this repository, including those of deleted jobs and any made outside this app.
+            Open one to browse it, restore files or download them.
+        </p>
+        {% endif %}
+
+        {% include "repositories/_restic_missing.html" %}
+
+        {% if job and repo %}
+        <p class="text-body-secondary" id="retention">
+            {% if repo.append_only %}
+            The repository is append-only, so old snapshots are removed on the server, not by this app.
+            {% elif retention_text %}
+            Older snapshots are removed automatically after each backup: {{ retention_text[0]|lower }}{{ retention_text[1:] }}.
+            {% else %}
+            Every snapshot is kept: this job has no rule that removes old ones.
+            {% endif %}
+            <a href="{{ url_for('jobs.edit_job', job_id=job.id) }}">Change</a>
+        </p>
+        {% endif %}
+
+        {% if job and not repo %}
+        <div class="alert alert-warning">This job has no repository. <a href="{{ url_for('jobs.edit_job', job_id=job.id) }}">Edit the job</a> and choose one.</div>
+        {% endif %}
+
+        {% if repo %}
+        <div class="card mb-3">
+            <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <h2 class="h6 mb-0">
+                    {% if error or not restic.ok %}Snapshots{% else %}{{ snapshots|length }} snapshot{{ '' if snapshots|length == 1 else 's' }}{% endif %}
+                    <span class="text-body-secondary fw-normal">in <a href="{{ url_for('repositories.detail', repo_id=repo.id) }}">{{ repo.name }}</a></span>
+                </h2>
+                <form method="post" action="{{ url_for('snapshots.refresh', repo_id=repo.id) }}" data-busy="Refreshing…">
+                    <input type="hidden" name="next" value="{{ request.path }}">
+                    <button type="submit" class="btn btn-sm btn-outline-secondary">
+                        <i class="bi bi-arrow-clockwise" aria-hidden="true"></i> Refresh
+                    </button>
+                </form>
+            </div>
+            <div class="card-body p-0">
+                {% if error %}
+                <div class="m-3">
+                    <p class="mb-2">The snapshots couldn't be listed, so this list may not be empty.</p>
+                    {% include "snapshots/_snapshot_error.html" %}
+                </div>
+                {% elif snapshots %}
+                <div class="table-responsive snapshot-table-wrap">
+                <table class="table table-hover align-middle mb-0 stack-table">
+                    <caption class="visually-hidden">Snapshots, newest first. Times are in {{ timezone_name }}.</caption>
+                    <thead>
+                        <tr>
+                            <th scope="col">Time</th>
+                            {% if not job %}<th scope="col">From</th>{% endif %}
+                            <th scope="col">Host</th>
+                            {% if not job %}<th scope="col">Folders</th>{% endif %}
+                            <th scope="col" class="text-end">New / changed files</th>
+                            <th scope="col" class="text-end">Data added</th>
+                            <th scope="col">ID</th>
+                            <th scope="col"><span class="visually-hidden">Actions</span></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in snapshots %}
+                        {% set s = row.snapshot %}
+                        <tr>
+                            <td class="text-nowrap" data-label="Time">
+                                {{ s.time|local_time_sec }}
+                                {% if row.run %}<div class="small"><a href="{{ url_for('history.detail', run_id=row.run.id) }}">Run #{{ row.run.id }}</a></div>{% endif %}
+                            </td>
+                            {% if not job %}
+                            <td data-label="From">
+                                {% if row.job %}<a href="{{ url_for('snapshots.job_snapshots', job_id=row.job.id) }}">{{ row.origin }}</a>
+                                {% else %}<span class="text-body-secondary">{{ row.origin }}</span>{% endif %}
+                                {% set other_tags = s.tags|reject('equalto', 'rcgui')|reject('equalto', row.job.snapshot_tag if row.job else '')|list %}
+                                {% if other_tags %}<div class="small text-body-secondary">Tags: <span class="font-monospace">{{ other_tags|join(', ') }}</span></div>{% endif %}
+                            </td>
+                            {% endif %}
+                            <td data-label="Host">{{ s.host or '--' }}</td>
+                            {% if not job %}
+                            <td class="font-monospace small text-break" data-label="Folders">{% for p in s.paths %}<div>{{ p }}</div>{% endfor %}</td>
+                            {% endif %}
+                            <td class="text-end text-nowrap" data-label="New / changed files">
+                                {% if s.files_new is not none %}{{ '{:,}'.format(s.files_new) }} / {{ '{:,}'.format(s.files_changed or 0) }}{% else %}--{% endif %}
+                            </td>
+                            <td class="text-end text-nowrap" data-label="Data added">{{ s.data_added|fmt_bytes if s.data_added is not none else '--' }}</td>
+                            <td class="font-monospace" data-label="ID">{{ s.short_id }}</td>
+                            <td class="text-end">
+                                <a class="btn btn-sm btn-outline-primary text-nowrap"
+                                   href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=s.id, job=job.id if job else None) }}"
+                                   aria-label="Browse and restore snapshot {{ s.short_id }} from {{ s.time|local_time_sec }}">
+                                    <i class="bi bi-folder2-open" aria-hidden="true"></i> Browse
+                                </a>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+                {% elif restic.ok %}
+                <p class="text-muted p-3 mb-0">
+                    {% if job %}No snapshots yet. They appear here after the job's first backup.{% else %}This repository has no snapshots yet.{% endif %}
+                </p>
+                {% endif %}
+            </div>
+            {% if job and repo %}
+            <div class="card-footer small text-body-secondary">
+                Snapshots of deleted jobs and those made outside this app are under
+                <a href="{{ url_for('snapshots.repo_snapshots', repo_id=repo.id) }}">All snapshots in {{ repo.name }}</a>.
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <div class="card mb-3" id="restores">
+            <div class="card-header"><h2 class="h6 mb-0">Recent restores</h2></div>
+            <div class="card-body p-0">
+                {% include "snapshots/_restores.html" %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

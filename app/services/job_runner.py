@@ -2,6 +2,8 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from sqlalchemy import or_
+
 from app.extensions import db
 from app.models import Job, RunHistory
 from app.services.run_errors import record_failures
@@ -26,10 +28,28 @@ class JobRunner:
         self.rclone = rclone_client
         self.bandwidth = bandwidth  # BandwidthController; None = no limits
         self.events = events  # EventBus; None = nobody listening
-        self._active_runs = {}  # {run_history_id: rclone_jobid}
+        # rclone runs only: {run_history_id: rclone_jobid}. The desktop
+        # watchdog clears it when rclone restarts. Restic runs are tracked by
+        # ``self.restic`` (a ResticRunner, set up by create_app).
+        self._active_runs = {}
+        self.restic = None
+        self.maintenance = None  # repository maintenance (forget, prune, check)
+        self.restores = None  # restores from snapshots (RestoreRunner)
+        self.snapshots = None  # snapshot browsing and downloads (Snapshots)
         self._pending_retries = set()  # run_ids awaiting delayed retry
         self._previewing = set()  # run_ids still counting deletions (dry run)
         self.suspects = SuspectTracker()
+
+    def busy(self):
+        """True while any rclone transfer, restic backup, restore, download
+        or repository maintenance task is running."""
+        return (
+            bool(self._active_runs)
+            or bool(self.restic is not None and self.restic.has_active())
+            or bool(self.maintenance is not None and self.maintenance.busy())
+            or bool(self.restores is not None and self.restores.busy())
+            or bool(self.snapshots is not None and self.snapshots.downloads)
+        )
 
     def is_previewing(self, run_id):
         return run_id in self._previewing
@@ -60,14 +80,25 @@ class JobRunner:
             job_id=job.id,
             triggered_by=triggered_by,
             status="running",
+            engine="restic" if job.is_restic else "rclone",
         )
         db.session.add(run)
         db.session.flush()  # get run.id
+
+        if job.is_restic:
+            # For restic the override skips the source checks.
+            self._restic().dispatch(run, job, override=allow_deletes)
+            return run
 
         run.stats_group = f"job_{run.id}"
         if self._dispatch(run, job, allow_deletes=allow_deletes):
             self._active_runs[run.id] = run.rclone_jobid
         return run
+
+    def _restic(self):
+        if self.restic is None:
+            raise RuntimeError("restic jobs aren't available in this runner")
+        return self.restic
 
     def _dispatch(self, run, job, allow_deletes=False):
         """Preflight, record the settings and start rclone for ``run``.
@@ -253,6 +284,7 @@ class JobRunner:
         if not self.events or run.triggered_by == "dry_run":
             return
         job = db.session.get(Job, run.job_id)
+        extra = {"engine": "restic"} if run.is_restic else {}
         self.events.emit(
             "run_finished",
             run_id=run.id,
@@ -263,6 +295,7 @@ class JobRunner:
             error_message=run.error_message,
             guard=run.guard,
             will_retry=will_retry,
+            **extra,
         )
 
     def _flag_delete_limit(self, run):
@@ -281,6 +314,9 @@ class JobRunner:
             self.bandwidth.reconcile(starting=starting)
 
     def stop_job(self, run):
+        if run.is_restic:
+            self._restic().stop(run)
+            return
         if run.rclone_jobid:
             try:
                 self.rclone.job_stop(run.rclone_jobid)
@@ -470,16 +506,42 @@ class JobRunner:
         # Limits depend on the time of day and on which runs are active, so
         # this also opens and closes bandwidth windows.
         self._update_bandwidth()
+        if self.restic is not None:
+            self.restic.reap_orphans()
 
-    def restore_active_runs(self):
-        """On startup, restore tracking or resume interrupted runs."""
-        running = RunHistory.query.filter_by(status="running").all()
+    def restore_active_runs(self, engine=None):
+        """On startup, restore tracking or resume interrupted runs.
+
+        ``engine`` limits it to "rclone" or "restic" runs. The desktop
+        watchdog passes "rclone" after restarting rclone: a restic backup
+        doesn't depend on rclone's process and must be left alone.
+        """
+        query = RunHistory.query.filter_by(status="running")
+        if engine == "rclone":
+            query = query.filter(
+                or_(RunHistory.engine.is_(None), RunHistory.engine != "restic")
+            )
+        elif engine == "restic":
+            query = query.filter(RunHistory.engine == "restic")
+        running = query.all()
         if running:
             logger.info(
                 "Found %d orphaned 'running' record(s) on startup", len(running)
             )
 
+        restic_repos = {}
         for run in running:
+            if run.is_restic:
+                db.session.expire(run)
+                if run.status != "running":
+                    continue
+                if self.restic is not None and self.restic.is_active(run.id):
+                    continue  # alive in this process
+                repo = self._recover_restic(run)
+                if repo is not None:
+                    restic_repos[repo.id] = repo
+                continue
+
             # Re-read from DB to get fresh state (guard against concurrent
             # workers that may have already processed this run).
             db.session.expire(run)
@@ -551,6 +613,48 @@ class JobRunner:
                     getattr(job, "max_retries", "?") if job else "?",
                 )
 
+        # restic children die with the server and can leave their locks
+        # behind. Same host, dead PID: a plain unlock sees them as stale.
+        if self.restic is not None:
+            for repo in restic_repos.values():
+                self.restic.unlock(repo, reason="restart")
+
+    def _recover_restic(self, run):
+        """A restic backup the server lost (restic doesn't outlive it).
+
+        Interrupted and resumed when the job auto-resumes, else failed, the
+        same rules as an rclone run lost on restart. Returns its repository.
+        """
+        job = db.session.get(Job, run.job_id)
+        repo = job.repository if job is not None else None
+        run.finished_at = datetime.utcnow()
+        run.phase = None
+        run.error_message = "Interrupted: the app stopped while this backup was running."
+        if (
+            job
+            and self.restic is not None
+            and not run.is_dry_run
+            and job.auto_resume
+            and (run.retry_count or 0) < (job.max_retries or 0)
+        ):
+            run.status = "interrupted"
+            db.session.commit()
+            new_run = self._resume_run(run, reason="startup_resume")
+            logger.info(
+                "Restic Run #%d interrupted, %s",
+                run.id,
+                f"resumed as Run #{new_run.id}" if new_run else "resume skipped",
+            )
+            self._emit_finished(
+                run, will_retry=bool(new_run and new_run.status == "running")
+            )
+        else:
+            run.status = "failed"
+            db.session.commit()
+            self._emit_finished(run)
+            logger.info("Restic Run #%d lost on restart, marked failed", run.id)
+        return repo
+
     def _resume_run(self, old_run, reason="auto_retry"):
         """Mark old_run as interrupted and start a fresh run for the same job.
 
@@ -593,8 +697,11 @@ class JobRunner:
             )
             return None
 
-        # Mark old run as interrupted (if not already)
-        if old_run.status not in ("interrupted", "stopped"):
+        # Mark old run as interrupted (if not already). A restic run that
+        # failed stays failed: it ended on its own, so "interrupted" would
+        # hide the failure (it is a retry of it, not a continuation).
+        keep_failed = old_run.is_restic and old_run.status == "failed"
+        if old_run.status not in ("interrupted", "stopped") and not keep_failed:
             old_run.status = "interrupted"
             old_run.finished_at = old_run.finished_at or datetime.utcnow()
             db.session.commit()
@@ -606,10 +713,21 @@ class JobRunner:
             triggered_by=reason,
             status="running",
             retry_of_run_id=old_run.id,
-            retry_count=old_run.retry_count + 1,
+            retry_count=(old_run.retry_count or 0) + 1,
+            engine="restic" if job.is_restic else "rclone",
         )
         db.session.add(new_run)
         db.session.flush()
+
+        if job.is_restic:
+            try:
+                # Held or failed at the start: the run itself says so.
+                self._restic().dispatch(new_run, job)
+            except Exception as e:
+                db.session.rollback()
+                logger.warning("Failed to resume job '%s': %s", job.name, e)
+                return None
+            return new_run
 
         new_run.stats_group = f"job_{new_run.id}"
 

@@ -112,6 +112,9 @@
                             ('warning', 'A backup has a warning (for example, many files fail)'),
                             ('recovered', 'A backup recovers'),
                             ('succeeded', 'Every successful backup'),
+                            ('repo_check_failed', 'A repository check finds errors'),
+                            ('repo_maintenance_failed', 'Removing old snapshots or pruning a repository fails'),
+                            ('restore_finished', 'A restore finishes or fails'),
                         ] %}
                         <div class="form-check">
                             <input class="form-check-input" type="checkbox" name="notify_on" value="{{ key }}"
@@ -161,6 +164,59 @@
                 </div>
             </div>
         </div>
+    </div>
+</div>
+
+<div class="card mb-3" id="repositories">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <h2 class="h6 mb-0"><i class="bi bi-safe" aria-hidden="true"></i> Backup Repositories</h2>
+        <a href="{{ url_for('repositories.new_repository') }}" class="btn btn-sm btn-primary">
+            <i class="bi bi-plus-lg" aria-hidden="true"></i> Add repository
+        </a>
+    </div>
+    <div class="card-body{{ ' p-0' if repositories and restic.ok }}">
+        {% include "repositories/_restic_missing.html" %}
+        {% if repositories %}
+        <div class="table-responsive">
+        <table class="table table-hover mb-0">
+            <thead>
+                <tr>
+                    <th>Name</th>
+                    <th>Location</th>
+                    <th>Status</th>
+                    <th>Last backup</th>
+                    <th>Used by</th>
+                    <th>Last check</th>
+                    <th>Last prune</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for repo in repositories %}
+                <tr>
+                    <td><a href="{{ url_for('repositories.detail', repo_id=repo.id) }}">{{ repo.name }}</a></td>
+                    <td class="font-monospace text-break small">{{ repo.display_location }}</td>
+                    <td>{% include "repositories/_status_badge.html" %}</td>
+                    <td class="text-nowrap">{{ repo_last_backup.get(repo.id)|time_ago }}</td>
+                    <td>
+                        {% for job in repo.jobs|sort(attribute='name') if job.is_restic %}
+                        <a href="{{ url_for('jobs.edit_job', job_id=job.id) }}" class="d-block">{{ job.name }}</a>
+                        {% else %}
+                        <span class="text-muted">No jobs</span>
+                        {% endfor %}
+                    </td>
+                    <td class="text-nowrap">{{ repo.last_check_at|time_ago }}</td>
+                    <td class="text-nowrap">{{ 'On the server' if repo.append_only else repo.last_prune_at|time_ago }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% else %}
+        <p class="text-muted mb-0">
+            No repositories yet. A repository is where restic backups keep their versioned, encrypted snapshots:
+            a folder, a rest-server on another machine, or an rclone remote.
+        </p>
+        {% endif %}
     </div>
 </div>
 

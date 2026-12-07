@@ -1,13 +1,19 @@
 from flask import Blueprint, current_app, flash, jsonify, redirect, render_template, request, url_for
 
 from app.extensions import db
-from app.models import BandwidthRule
+from app.models import BandwidthRule, Repository
 from app.services import bandwidth
 from app.services import remotes as remote_setup
 
 settings_bp = Blueprint("settings", __name__)
 
 _sign_ins = remote_setup.SignIns()
+
+
+def _repo_last_backups():
+    from app.services.repositories import last_backups
+
+    return last_backups()
 
 
 @settings_bp.route("/")
@@ -39,6 +45,9 @@ def index():
         rclone_connected=rclone_connected,
         bandwidth_rules=[bandwidth.rule_to_dict(r) for r in global_rules],
         bandwidth_now=bandwidth.describe_rule(limit.rule) if limit else None,
+        repositories=Repository.query.order_by(Repository.name).all(),
+        repo_last_backup=_repo_last_backups(),
+        restic=current_app.config["RESTIC_CLIENT"].status(),
     )
 
 

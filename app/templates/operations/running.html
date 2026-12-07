@@ -4,11 +4,84 @@
 
 {% block content %}
 <div class="d-flex justify-content-between align-items-center mb-3">
-    <h1 class="h4"><i class="bi bi-play-circle"></i> Running Operations</h1>
+    <h1 class="h4" id="running-title" tabindex="-1"><i class="bi bi-play-circle" aria-hidden="true"></i> Running Operations</h1>
 </div>
 
 <!-- Announces runs starting and finishing; progress itself is not live. -->
 <div id="live-status" class="visually-hidden" role="status" aria-live="polite"></div>
+
+{% if restores %}
+<section class="mb-4" id="restores" aria-labelledby="restores-title">
+    <h2 class="h5" id="restores-title"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Restores</h2>
+    {% for row in restores %}
+    {% set r = row.restore %}
+    {% set running = r.status == 'running' %}
+    <div class="card mb-3 restore-item" id="restore-{{ r.id }}" data-restore-id="{{ r.id }}"{% if running %} data-running="1"{% endif %}>
+        <div class="card-body">
+            <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                <div class="min-w-0">
+                    <h3 class="h5 mb-1 font-monospace text-break">{{ row.what }}</h3>
+                    <small class="text-muted text-break d-block">
+                        From snapshot <span class="font-monospace">{{ r.snapshot_id[:8] }}</span>
+                        in {{ row.repo.name if row.repo else 'a repository' }} to
+                        <span class="font-monospace">{{ row.spec.target }}</span>
+                        &middot; Started {{ r.started_at|local_time_sec }}
+                    </small>
+                </div>
+                {% if running %}
+                <form action="{{ url_for('snapshots.stop_restore', restore_id=r.id) }}" method="post" class="flex-shrink-0"
+                      data-confirm="Stop this restore? Files already written stay where they are; the rest aren't restored."
+                      data-confirm-title="Stop restore?" data-confirm-label="Stop restore">
+                    <button type="submit" class="btn btn-outline-danger text-nowrap" aria-label="Stop restoring {{ row.what }}">
+                        <i class="bi bi-stop-fill" aria-hidden="true"></i> Stop
+                    </button>
+                </form>
+                {% else %}
+                <form action="{{ url_for('snapshots.dismiss_restore', restore_id=r.id) }}" method="post" class="flex-shrink-0">
+                    <button type="submit" class="btn btn-outline-secondary text-nowrap" aria-label="Dismiss the result of restoring {{ row.what }}">
+                        <i class="bi bi-x-lg" aria-hidden="true"></i> Dismiss
+                    </button>
+                </form>
+                {% endif %}
+            </div>
+            {% if running %}
+            <div class="progress mb-2" style="height: 25px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated"
+                     role="progressbar" aria-label="Progress of restoring {{ row.what }}"
+                     aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+                     style="width: 0%">0%</div>
+            </div>
+            <p class="restore-stage small mb-2" role="status">{% if row.waiting_for %}Waiting for “{{ row.waiting_for }}” on this repository to finish…{% else %}Opening the repository…{% endif %}</p>
+            <div class="run-stats">
+                <dl class="run-stats-group" aria-label="Data">
+                    <div><dt>Speed</dt><dd class="restore-speed">--</dd></div>
+                    <div><dt>Restored</dt><dd class="restore-bytes">--</dd></div>
+                    <div><dt>Total</dt><dd class="restore-total-bytes">--</dd></div>
+                </dl>
+                <dl class="run-stats-group" aria-label="Files and folders">
+                    <div><dt>Items restored</dt><dd class="restore-files">--</dd></div>
+                    <div><dt>Already the same</dt><dd class="restore-skipped">--</dd></div>
+                    <div><dt>Errors</dt><dd class="restore-errors">--</dd></div>
+                </dl>
+            </div>
+            <p class="small text-muted mt-2 mb-0">Items are files and folders.</p>
+            {% else %}
+            <p class="mb-0">
+                {% include "snapshots/_restore_badge.html" %}
+                <span class="ms-1">
+                    {{ '{:,}'.format(r.files_restored or 0) }} item{{ '' if r.files_restored == 1 else 's' }} restored{% if row.summary.total_files %} of {{ '{:,}'.format(row.summary.total_files) }}{% endif %},
+                    {{ r.bytes_restored|fmt_bytes }} written{% if r.errors %}, {{ '{:,}'.format(r.errors) }} error{{ '' if r.errors == 1 else 's' }}{% endif %}.
+                </span>
+                {% if r.error_message %}<span class="d-block small text-body-secondary mt-1">{{ r.error_message }}</span>{% endif %}
+                <a href="{{ url_for('snapshots.restore_detail', restore_id=r.id) }}" class="d-inline-block mt-1">Details</a>
+            </p>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+</section>
+{% if runs %}<h2 class="h5"><i class="bi bi-play-circle" aria-hidden="true"></i> Runs</h2>{% endif %}
+{% endif %}
 
 <div id="running-operations">
     {% if runs %}
@@ -24,13 +97,22 @@
                             {% if run.is_dry_run %}<span class="badge bg-secondary ms-1">Dry run</span>{% endif %}
                         </h2>
                         <small class="text-muted">
+                            {% if run.is_restic %}
+                            Backup to {{ run.job.target_label if run.job else 'a repository' }} &middot;
+                            Started {{ run.started_at|local_time_sec }}
+                            {% else %}
                             {{ run.job.sync_type if run.job else '' }} &middot;
                             Started {{ run.started_at|local_time_sec }}
                             &middot; rclone job #{{ run.rclone_jobid }}
+                            {% endif %}
                         </small>
                     </div>
                     <form action="{{ url_for('ops.stop_job', run_id=run.id) }}" method="post"
+                          {% if run.is_restic %}
+                          data-confirm="Stop this backup? It won't save a snapshot. restic saves its progress every few minutes, and data uploaded before the last save is reused by the next backup."
+                          {% else %}
                           data-confirm="Stop this run? Files already transferred stay where they are, and the run is recorded as stopped."
+                          {% endif %}
                           data-confirm-label="Stop run">
                         <button type="submit" class="btn btn-outline-danger" aria-label="Stop {{ run_name }}">
                             <i class="bi bi-stop-fill" aria-hidden="true"></i> Stop
@@ -38,7 +120,43 @@
                     </form>
                 </div>
 
-                {% if run.phase == 'preview' %}
+                {% if run.phase == 'waiting' %}
+                <p class="mb-0" role="status">
+                    <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>
+                    <strong>Waiting for maintenance</strong>
+                    <span class="text-muted d-block small">Maintenance is running on this repository. The backup starts as soon as it finishes.</span>
+                </p>
+                {% elif run.is_restic %}
+                <div class="progress mb-2" style="height: 25px;">
+                    <div class="progress-bar progress-bar-striped progress-bar-animated"
+                         role="progressbar" aria-label="Progress of {{ run_name }}"
+                         aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+                         style="width: 0%">0%</div>
+                </div>
+                <p class="restic-stage small mb-2" role="status" hidden></p>
+
+                <div class="run-stats">
+                    <dl class="run-stats-group" aria-label="Data">
+                        <div><dt>Speed</dt><dd class="transfer-speed">--</dd></div>
+                        <div><dt>Scanned</dt><dd class="transfer-bytes">--</dd></div>
+                        <div><dt>Remaining</dt><dd class="transfer-remaining">--</dd></div>
+                        <div><dt>ETA</dt><dd class="transfer-eta">--</dd></div>
+                    </dl>
+                    <dl class="run-stats-group" aria-label="Files">
+                        <div><dt>Files left</dt><dd class="transfer-files-left">--</dd></div>
+                        <div><dt>Files done</dt><dd class="transfer-files">--</dd></div>
+                        <div><dt>Errors</dt><dd class="transfer-errors">--</dd></div>
+                    </dl>
+                </div>
+                <p class="small text-muted mt-2 mb-0">Unchanged files are only read, not uploaded again. The amount added to the repository is shown when the backup ends.</p>
+
+                <div class="mt-3 current-files" style="display: none;">
+                    <small class="text-body-secondary">Currently reading:</small>
+                    <div class="file-list"></div>
+                </div>
+
+                {{ run_errors(run, live=True) }}
+                {% elif run.phase == 'preview' %}
                 <p class="mb-0" role="status">
                     <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>
                     <strong>Counting deletions</strong>
@@ -90,7 +208,7 @@
             </div>
         </div>
         {% endfor %}
-    {% else %}
+    {% elif not restores %}
         <div class="text-center py-5">
             <i class="bi bi-pause-circle display-1 text-body-secondary" aria-hidden="true"></i>
             <p class="text-body-secondary mt-3">No operations running.</p>
@@ -107,4 +225,5 @@
 <script src="{{ url_for('static', filename='js/errors.js') }}"></script>
 <script src="{{ url_for('static', filename='js/suspects.js') }}"></script>
 <script src="{{ url_for('static', filename='js/preview.js') }}"></script>
+<script src="{{ url_for('static', filename='js/restores.js') }}"></script>
 {% endblock %}

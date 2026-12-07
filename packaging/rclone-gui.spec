@@ -6,6 +6,7 @@ datas = [
     ("../app/static", "app/static"),
     ("../desktop/assets", "desktop/assets"),
     ("bin/rclone-README.txt", "bin"),
+    ("bin/restic-LICENSE.txt", "bin"),
     ("../LICENSE", "."),
 ]
 # APScheduler finds its triggers and executors through package metadata.
@@ -17,7 +18,7 @@ datas += collect_data_files("apprise")
 analysis = Analysis(
     ["entry.py"],
     pathex=[".."],
-    binaries=[("bin/rclone.exe", "bin")],
+    binaries=[("bin/rclone.exe", "bin"), ("bin/restic.exe", "bin")],
     datas=datas,
     hiddenimports=[
         "pystray._win32",

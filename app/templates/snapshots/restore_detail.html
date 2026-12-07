@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}Restore #{{ r.id }} - rClone GUI{% endblock %}
+
+{% block content %}
+{% set spec = row.spec %}
+{% set summary = row.summary %}
+<div class="row justify-content-center">
+    <div class="col-lg-8 min-w-0">
+        <p class="mb-2"><a href="{{ url_for('snapshots.list_restores') }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> Restores</a></p>
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+            <h1 class="h4 mb-0"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Restore #{{ r.id }}</h1>
+            {% include "snapshots/_restore_badge.html" %}
+        </div>
+
+        {% if r.error_message %}
+        <div class="alert {{ 'alert-warning' if r.status == 'stopped' else 'alert-danger' }}" role="alert">
+            {{ r.error_message }}
+            {% if r.error_message == 'Wrong repository password' and r.repository %}
+            <a href="{{ url_for('repositories.detail', repo_id=r.repository_id) }}#change-password" class="ms-1">Change the saved password</a>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <div class="card mb-3">
+            <div class="card-body">
+                <dl class="row mb-0">
+                    <dt class="col-sm-4 text-muted fw-normal">From</dt>
+                    <dd class="col-sm-8 text-break">
+                        Snapshot <span class="font-monospace">{{ r.snapshot_id[:8] }}</span>
+                        {% if snapshot_time %}from {{ snapshot_time|local_time_sec }}{% endif %}
+                        {% if row.job_name %}of {% if row.job %}<a href="{{ url_for('snapshots.job_snapshots', job_id=row.job.id) }}">{{ row.job_name }}</a>{% else %}{{ row.job_name }} (deleted job){% endif %}{% endif %}
+                        in {% if r.repository %}<a href="{{ url_for('snapshots.repo_snapshots', repo_id=r.repository_id) }}">{{ r.repository.name }}</a>{% else %}a removed repository{% endif %}
+                    </dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Restored</dt>
+                    <dd class="col-sm-8 font-monospace text-break">{% for p in sources %}<div>{{ p }}</div>{% endfor %}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">To</dt>
+                    <dd class="col-sm-8 text-break">
+                        <span class="font-monospace">{{ spec.target }}</span>
+                        <div class="small text-body-secondary">
+                            {% if spec.mode == 'original' %}The original location; replaced: {{ row.overwrite_label|lower }}{% else %}A new folder{% endif %}
+                        </div>
+                    </dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Started</dt>
+                    <dd class="col-sm-8">{{ r.started_at|local_time_sec }}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Took</dt>
+                    <dd class="col-sm-8">{{ row.duration|fmt_duration if row.duration else '--' }}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Items restored</dt>
+                    <dd class="col-sm-8">
+                        {{ '{:,}'.format(r.files_restored or 0) }}{% if summary.total_files %} of {{ '{:,}'.format(summary.total_files) }}{% endif %}
+                        <span class="small text-body-secondary">(files and folders)</span>
+                    </dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Already the same</dt>
+                    <dd class="col-sm-8">{{ '{:,}'.format(summary.files_skipped or 0) }}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Data written</dt>
+                    <dd class="col-sm-8">{{ r.bytes_restored|fmt_bytes }}</dd>
+                    <dt class="col-sm-4 text-muted fw-normal">Errors</dt>
+                    <dd class="col-sm-8">{{ '{:,}'.format(r.errors or 0) }}</dd>
+                </dl>
+            </div>
+        </div>
+
+        {% if summary.errors %}
+        <div class="card mb-3">
+            <div class="card-header"><h2 class="h6 mb-0">Errors{% if r.errors > summary.errors|length %} (first {{ summary.errors|length }} of {{ '{:,}'.format(r.errors) }}){% endif %}</h2></div>
+            <ul class="list-group list-group-flush font-monospace small">
+                {% for e in summary.errors %}<li class="list-group-item text-break">{% if e.item %}{{ e.item }}: {% endif %}{{ e.message }}</li>{% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

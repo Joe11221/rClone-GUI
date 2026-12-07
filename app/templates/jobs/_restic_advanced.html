@@ -1,0 +1,55 @@
+{# "Advanced restic options" on the job form. #}
+<fieldset class="jf-section" data-engine-section="restic" {% if not is_restic %}disabled hidden{% endif %}>
+<details class="card mb-3 jf-advanced" id="restic-advanced" {% if restic_advanced_open %}open{% endif %}>
+    <summary class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-chevron-right jf-chevron" aria-hidden="true"></i>
+        <h2 class="h6 mb-0">Advanced restic options</h2>
+        <span class="badge bg-secondary ms-auto" data-changed-count hidden></span>
+    </summary>
+    <div class="card-body">
+        <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="exclude_caches" name="exclude_caches"
+                   data-default-checked="1" {{ 'checked' if f.exclude_caches }}>
+            <label class="form-check-label" for="exclude_caches">
+                Leave out cache folders
+                <small class="text-muted d-block">Folders marked with a <code>CACHEDIR.TAG</code> file (<code>--exclude-caches</code>).</small>
+            </label>
+        </div>
+        {% if not is_windows %}
+        <div class="form-check mb-2">
+            <input type="checkbox" class="form-check-input" id="one_file_system" name="one_file_system"
+                   data-default-checked="0" {{ 'checked' if f.one_file_system }}>
+            <label class="form-check-label" for="one_file_system">
+                Stay on one file system
+                <small class="text-muted d-block">Don't follow into other drives mounted inside these folders (<code>--one-file-system</code>).</small>
+            </label>
+        </div>
+        {% endif %}
+        <div class="form-check mb-3">
+            <input type="checkbox" class="form-check-input" id="skip_if_unchanged" name="skip_if_unchanged"
+                   data-default-checked="0" {{ 'checked' if f.skip_if_unchanged }}>
+            <label class="form-check-label" for="skip_if_unchanged">
+                Skip the snapshot when nothing changed
+                <small class="text-muted d-block">The run still counts as a success (<code>--skip-if-unchanged</code>).</small>
+            </label>
+        </div>
+
+        <div class="mb-0">
+            <label for="restic_flags" class="form-label">Extra backup flags</label>
+            <textarea class="form-control font-monospace{{ ' is-invalid' if errors.get('restic_flags') }}"
+                      id="restic_flags" name="restic_flags" rows="3" data-default=""
+                      spellcheck="false" autocapitalize="off" autocomplete="off"
+                      aria-describedby="restic_flags_help{{ ' restic_flags-error' if errors.get('restic_flags') }}"
+                      {% if errors.get('restic_flags') %}aria-invalid="true"{% endif %}
+                      placeholder="One flag per line, e.g.:&#10;--exclude-larger-than 2G&#10;--read-concurrency 4">{{ f.restic_flags }}</textarea>
+            {{ field_errors('restic_flags') }}
+            <div class="form-text" id="restic_flags_help">
+                One <code>restic backup</code> flag per line, written as on the command line.
+                The repository, password, host, tags and speed limit are set by the app and can't be added here.
+            </div>
+        </div>
+
+        <div class="bw-home" data-bw-home="restic">{% if is_restic %}{{ bw_block }}{% endif %}</div>
+    </div>
+</details>
+</fieldset>

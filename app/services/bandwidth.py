@@ -20,6 +20,8 @@ import threading
 from collections import namedtuple
 from datetime import datetime
 
+from sqlalchemy import or_
+
 from app.extensions import db
 from app.models import BandwidthRule, Job, RunHistory
 
@@ -131,6 +133,40 @@ def effective_limit(rules, jobs, now):
                     consider(rule)
             elif rule.job_id == job.id:
                 consider(rule)
+    return best
+
+
+def repo_remotes(repo):
+    """(remote names, uses a remote) for a restic repository: only an
+    ``rclone:remote:path`` repository goes through an rclone remote."""
+    if repo is None or repo.kind != "rclone":
+        return set(), False
+    rest = (repo.location or "")[len("rclone:"):]
+    name = rest.split(":", 1)[0].split(",", 1)[0]
+    return ({name} if name else set()), True
+
+
+def restic_limit(rules, job, repo, now):
+    """The lowest limit for a restic backup starting now, or None.
+
+    restic can't share rclone's limiter and can't change speed mid-run, so
+    the rules are read once, at the start: global rules for everything, the
+    job's own rules, and remote-scoped rules when the repository is on an
+    rclone remote.
+    """
+    names, has_remote = repo_remotes(repo)
+    best = None
+    for rule in rules:
+        if not rule_active(rule, now):
+            continue
+        if rule.job_id is None:
+            if not _global_rule_matches(rule, names, has_remote):
+                continue
+        elif rule.job_id != job.id:
+            continue
+        speed = bytes_per_second(rule.limit_value, rule.limit_unit)
+        if best is None or speed < best.bytes_per_second:
+            best = Limit(speed, rule)
     return best
 
 
@@ -422,11 +458,18 @@ class BandwidthController:
         self._failing = False  # so an rclone outage is logged once, not every tick
 
     def _running_jobs(self):
+        # Only rclone runs share rclone's limiter; restic sets its own at start.
         return (
             Job.query.join(RunHistory, RunHistory.job_id == Job.id)
             .filter(RunHistory.status == "running")
+            .filter(or_(Job.engine.is_(None), Job.engine != "restic"))
             .all()
         )
+
+    def restic_limit(self, job, repo):
+        """The :class:`Limit` for a restic backup of ``job`` starting now."""
+        rules = BandwidthRule.query.filter_by(enabled=True).all()
+        return restic_limit(rules, job, repo, datetime.now(self.timezone))
 
     def current(self, starting=None):
         """The :class:`Limit` that applies right now, or None."""

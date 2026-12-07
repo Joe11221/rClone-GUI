@@ -38,6 +38,18 @@ class Config:
     RCLONE_RC_PASS = os.environ.get("RCLONE_RC_PASS", "")
     # Run directly for browser sign-ins, which rclone's API doesn't offer.
     RCLONE_BINARY = os.environ.get("RCLONE_BINARY", "rclone")
+    # restic runs as a child process for backup jobs (it has no API).
+    RESTIC_BINARY = os.environ.get("RESTIC_BINARY", "restic")
+    # Must survive restarts, or restic downloads the repo's metadata again.
+    # Empty = "restic-cache" in the instance folder.
+    RESTIC_CACHE_DIR = os.environ.get("RESTIC_CACHE_DIR", "")
+    # Recorded in snapshots and used to find the previous one. A container's
+    # hostname changes when it is recreated, so it is fixed here.
+    # Empty = this machine's hostname.
+    RESTIC_HOST = os.environ.get("RESTIC_HOST", "")
+    # Encrypts repository passwords in the database. Kept apart from the
+    # database file. Empty = "restic.key" in the instance folder.
+    RESTIC_KEY_FILE = os.environ.get("RESTIC_KEY_FILE", "")
     # IANA name (e.g. "America/New_York"). Used both for displaying times and
     # for interpreting cron schedules.
     TIMEZONE = os.environ.get("TIMEZONE", "UTC")

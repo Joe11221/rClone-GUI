@@ -19,7 +19,7 @@
                             <option value="">Select a job...</option>
                             {% for job in jobs %}
                                 {% if not job.schedule %}
-                                <option value="{{ job.id }}" {{ 'selected' if selected_job_id == job.id }}>{{ job.name }} ({{ job.sync_type }})</option>
+                                <option value="{{ job.id }}" {{ 'selected' if selected_job_id == job.id }}>{{ job.name }} ({{ job.type_label }})</option>
                                 {% endif %}
                             {% endfor %}
                         </select>

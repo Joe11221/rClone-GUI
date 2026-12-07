@@ -2,7 +2,12 @@
 {% block title %}History - rClone GUI{% endblock %}
 
 {% block content %}
-<h1 class="h4 mb-3"><i class="bi bi-journal-text"></i> Run History</h1>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <h1 class="h4 mb-0"><i class="bi bi-journal-text"></i> Run History</h1>
+    <a href="{{ url_for('snapshots.list_restores') }}" class="btn btn-outline-secondary">
+        <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Restores
+    </a>
+</div>
 
 <form method="get" action="{{ url_for('history.list_history') }}" class="row g-2 align-items-end mb-3">
     <div class="col-sm-5 col-md-4 col-lg-3">
@@ -109,9 +114,9 @@
                         0
                     {% endif %}
                 </td>
-                <td><span class="badge bg-secondary">{{ 'Dry run' if run.is_dry_run else run.triggered_by }}</span></td>
+                <td><span class="badge bg-secondary">{{ run.trigger_label }}</span></td>
                 <td><div class="d-flex gap-1">
-                    {% if run.status in ['failed', 'interrupted'] and run.job and not run.guard and not run.is_dry_run %}
+                    {% if run.can_resume %}
                     <form method="post" action="{{ url_for('ops.resume_run', run_id=run.id) }}" class="d-inline">
                         <button type="submit" class="btn btn-sm btn-outline-secondary" title="Resume" aria-label="Resume run {{ run.id }} of {{ run.job.name }}">
                             <i class="bi bi-arrow-clockwise"></i>
@@ -120,7 +125,7 @@
                     {% endif %}
                     {% if run.guard and run.status in ['held', 'failed'] and run.job %}
                     <form method="post" action="{{ url_for('ops.start_job', job_id=run.job_id) }}" class="d-inline"
-                          data-confirm="This run will skip the safety checks and may delete files at the destination. Continue?" data-confirm-label="Run anyway">
+                          data-confirm="{{ 'This backup will skip the safety checks and may save a snapshot of a missing or empty folder. Continue?' if run.is_restic else 'This run will skip the safety checks and may delete files at the destination. Continue?' }}" data-confirm-label="Run anyway">
                         <input type="hidden" name="override" value="1">
                         <button type="submit" class="btn btn-sm btn-outline-secondary" title="Run anyway" aria-label="Run {{ run.job.name }} anyway, skipping safety checks">
                             <i class="bi bi-shield-slash"></i>

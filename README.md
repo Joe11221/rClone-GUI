@@ -19,6 +19,11 @@ or the small ones wait behind them. The job form lets you set that order (see
 [Why size + mixed ordering?](#why-size--mixed-ordering)), and the dashboard and
 failure list stay readable with thousands of files in a run.
 
+rclone copies files; it doesn't keep versions you can go back to. For that, the
+app also runs [restic](https://restic.net) backups: versioned, deduplicated,
+encrypted snapshots of your folders, scheduled and checked the same way as your
+rclone jobs, so one dashboard still answers "did my backups run?".
+
 It runs in Docker on a home server, or as a Windows app on a desktop PC. Both
 use the same web UI.
 
@@ -43,6 +48,8 @@ succeeds, and tells you when one doesn't.
 
 It is a standalone app, separate from the upstream rclone web GUI. It never
 shells out to rclone: every operation goes through the **rclone RC HTTP API**.
+restic has no API, so restic backups run the `restic` command instead (see
+[Architecture](#architecture)).
 
 ![Dashboard: one line says whether your backups are on schedule, then rclone status, speed and totals, live transfers, what runs next, and each job with its state](docs/screenshots/dashboard.png)
 
@@ -159,6 +166,56 @@ shells out to rclone: every operation goes through the **rclone RC HTTP API**.
   setup for every storage type rclone supports (including browser sign-in for
   Google Drive, OneDrive and Dropbox), and deletes ones you no longer use.
   Deleting a remote leaves the files on it alone.
+- **restic repositories.** **Settings → Backup Repositories** holds the places
+  restic backs up to: a folder on this machine, a restic REST server, an rclone
+  remote, or any other restic location. **Test connection** says what it found
+  in plain words ("Connected", "Wrong password", "Couldn't reach pi: no
+  answer"). A new repository gets a generated password that the app shows once
+  in full and asks you to save elsewhere before **Create repository** runs
+  `restic init`. The app never creates a repository on its own. Passwords are
+  stored encrypted, with the key in a separate file. See
+  [docs/restic-remote.md](docs/restic-remote.md) for a repository on another
+  machine, rest-server and Tailscale.
+- **restic backup jobs.** Choose **restic backup** at the top of the job form:
+  one or more folders, a repository, excludes in restic's syntax, and the same
+  schedules, dry run, auto-resume, health, notifications and history as rclone
+  jobs. The Running page shows live progress. Files restic couldn't read (for
+  example, files another program has locked) don't fail the backup; the job
+  shows a `warning` with the count. Bandwidth rules apply too, but restic takes
+  the limit in force when a backup starts and keeps it until it ends.
+- **Retention and maintenance.** After each backup the app removes the job's
+  old snapshots by its retention rules (by default, 7 daily, 4 weekly and 12
+  monthly), and only that job's: each job tags its snapshots with a tag of its
+  own. Prune runs every 30 days, a check every 7 days, and a check that reads a
+  twelfth of the data every 30 days; you set the intervals per repository.
+  Maintenance and backups on the same repository wait for each other. Append-only
+  servers are supported: the app then leaves removing and pruning to the server.
+- **Snapshots and restore.** A restic job's **Snapshots** page states its
+  retention policy and lists its snapshots with the run that made each one. A
+  run whose snapshot retention has since removed says "Removed by retention".
+  Browse any snapshot, then restore files or folders, or download them: a file
+  as itself, a folder as a zip.
+  - **New folder** (the default) is prefilled with a folder outside every
+    restic job's sources, and the page warns if the folder you pick is inside
+    one, since its next backup would include the restored files. If the folder
+    already has files in it, the app previews the restore first and asks you to
+    confirm before it replaces any. Picking the folder the items came from
+    switches to the original-location restore.
+  - **Original location** replaces "Files that differ from the backup" by
+    default (`--overwrite if-changed`); you can choose older-only, every file,
+    or none. A preview always runs first, lists what would be replaced and
+    which files are kept (newer on disk, or already the same), and you confirm
+    before anything is written.
+  - The target must be a folder on a full path: a bare drive or root is
+    refused, network shares (`\\server\share\...`) work, and the drive or share
+    must exist.
+  - Restores run on the Running page, which keeps finished ones for 10
+    minutes. **Restores** on the History page lists them all, each with its own
+    page. Counts are items (files and folders). Restores never count toward
+    backup health.
+  - The repository's **All snapshots** list includes snapshots of deleted
+    jobs, labelled "Deleted job: *name*". Deleting a job keeps its snapshots
+    unless you tick the box to delete them too.
 - **Bandwidth limits.** Any number of weekly rules, each with days, a time
   window (overnight windows work) and a speed in KiB/s, MiB/s, GiB/s or Mbit/s.
   Set them per job, or for the whole app in Settings, where a rule can cover
@@ -208,6 +265,34 @@ destination.
 On a held run, **Preview this sync** starts a dry run so you can see what it
 would do. **Run anyway** starts the job once with all three checks off, after
 you confirm. Use it when you expect the deletions.
+
+### restic backups
+
+A restic backup never deletes your files, but a bad snapshot can still cost
+you good ones: retention counts snapshots, so an empty snapshot from a dropped
+mount pushes an older, complete one out. The app guards against that and
+restic's other sharp edges:
+
+- **Empty or missing source.** Before each backup, the app checks every folder
+  in the job. If any is missing, unreadable, empty, or doesn't answer within 30
+  seconds, it holds the whole run and makes no snapshot.
+- **Repository inside a source.** For a folder repository, the app holds the
+  run if a source contains the repository folder or sits inside it, since the
+  backup would include its own repository.
+- **Retention stays in its lane.** Removing old snapshots is scoped to the
+  job's own tag, so it never touches another job's snapshots or ones the app
+  didn't make.
+- **No automatic init.** Only **Create repository** creates one. An offline
+  server or a dropped mount shows up as "No repository here", never as a new,
+  empty repository.
+- **A failed check stops deletions.** If a repository check finds errors, the
+  repository shows **Check failed**, its jobs turn `failing`, and the app pauses
+  removing old snapshots and pruning there until a check passes, because older
+  snapshots may be the only intact copies.
+
+**Run anyway** on a held restic backup skips the source checks once. The app
+never runs `restic unlock --remove-all`; after a stop or a restart it only
+removes stale locks.
 
 ## Why size + mixed ordering?
 
@@ -265,6 +350,21 @@ password.
 The app keeps its data in `%LOCALAPPDATA%\rClone GUI` and leaves it in place on
 uninstall. It doesn't support password-encrypted rclone configs yet.
 
+restic is included too, so restic backups need nothing else installed. A few
+things differ from Docker:
+
+- The app runs as you, without admin rights, so it can't use Windows shadow
+  copies (VSS). Files another program has open and locked, such as a running
+  database or an Outlook data file, can't be read. The backup still completes
+  without them, and the job shows a `warning` with the number of files it
+  skipped. Close those programs during the backup, or leave those files out.
+- Snapshots record the PC's name, and restic uses it to find each backup's
+  previous snapshot. If you rename the PC, the next backup reads every file
+  again; retention is unaffected.
+- Stopping a backup stops restic at once and clears the lock it leaves behind.
+- To reach a repository on another machine over Tailscale, install the
+  Tailscale client on the PC. See [docs/restic-remote.md](docs/restic-remote.md).
+
 See [docs/standalone-windows.md](docs/standalone-windows.md) for the design and
 build steps.
 
@@ -275,7 +375,7 @@ You need Docker with the Compose plugin, and an existing rclone config
 
 ```bash
 cp .env.example .env
-# Edit .env: TIMEZONE, RCLONE_CONFIG, DATA_PATH, (PORT, BIND_ADDRESS)
+# Edit .env: TIMEZONE, RCLONE_CONFIG, DATA_PATH, (PORT, BIND_ADDRESS, RESTIC_REPOS_PATH)
 docker compose up -d --build
 ```
 
@@ -302,6 +402,8 @@ placeholder values such as `change-me`.
 | `RCLONE_CONFIG` | `~/.config/rclone` | Host path to the rclone config directory (where your remotes live) |
 | `DATA_PATH` | `/mnt/storage` | Host data path, mounted at `/mnt/` inside the container |
 | `ALLOWED_HOSTS` | any | Comma-separated `host:port` values the app answers to, e.g. `nas.lan:9020`. Setting it blocks DNS rebinding attacks |
+| `RESTIC_HOST` | `rclone-gui` | Host name recorded in restic snapshots. restic uses it to find each backup's previous snapshot, so keep it the same across upgrades and rebuilds. The container's own hostname changes when it is recreated, which is why it's fixed here. |
+| `RESTIC_REPOS_PATH` | (none) | Optional host folder for restic repositories, such as a ZFS dataset, mounted at `/repos`. Also uncomment the matching line in `docker-compose.yml`, then add a repository at `/repos/<name>`. |
 
 Example for a home server you want to reach from other machines on your LAN:
 
@@ -314,13 +416,21 @@ DATA_PATH=/mnt
 
 ### Volumes
 
-- `./data` -> `/app/instance`: SQLite database (gitignored)
+- `./data` -> `/app/instance`: SQLite database (gitignored). It also holds
+  `restic.key`, the key that encrypts saved repository passwords, and
+  `restic-cache/`, restic's cache of repository metadata. Without the cache,
+  restic downloads that metadata again; without the key, the app can't read the
+  saved passwords. Back up `./data` as a whole, and keep a copy of each
+  repository password outside it anyway.
 - `${RCLONE_CONFIG}` -> `/root/.config/rclone`: rclone remotes and config. It
   holds your cloud credentials; keep it out of version control.
 - `${DATA_PATH}` -> `/mnt/` (**read-write**): the host data hierarchy. The
   container can write to everything under `DATA_PATH`, and `move` jobs to local
   destinations need that. Point it at the narrowest directory that works for
   you.
+- `${RESTIC_REPOS_PATH}` -> `/repos` (optional, commented out): a folder for
+  restic repositories, kept apart from `/mnt` so a job that backs up `/mnt`
+  doesn't include its own repository.
 
 ### Upgrading
 
@@ -336,6 +446,12 @@ If you ran an earlier build from this repository:
   `manual` ("Not scheduled") instead of `pending`. `/api/health` has a new
   `manual` count.
 - Existing jobs keep their sync type. Only new jobs default to Copy.
+- restic backups add new tables (repositories, restores, maintenance tasks) and
+  new columns on jobs and runs. The app creates them on startup; existing
+  rclone jobs are unchanged. The image now includes restic, and the app has a
+  new Python dependency (`cryptography`), so rebuild the image (`--build`)
+  rather than only restarting it. On first use the app creates `restic.key` and
+  `restic-cache/` in `./data`.
 
 The app creates and upgrades its database schema on startup
 (`db.create_all()` plus `_ensure_columns()` in `app/__init__.py`), so you don't
@@ -349,14 +465,25 @@ Schedules now run in `TIMEZONE`, so set it and check your cron expressions.
 
 ```
 Browser <--HTTP/SSE--> Gunicorn (gevent, 1 worker) :8080 <--RC HTTP--> rclone rcd :5572
-                              |
-                          SQLite (./data)
+                              |          |
+                     SQLite (./data)     +--child process per command--> restic --> repository
 ```
 
 `entrypoint.sh` starts both `rclone rcd` and Gunicorn in a single container.
 rclone's RC API listens on `127.0.0.1` inside the container behind a password
 generated on every start, so only the Flask app can reach it. (rclone only
 allows adding remotes through an authenticated API.)
+
+**restic is the one exception to "never shells out".** restic has no API, so
+the app starts `restic` as a child process for each command (`backup`,
+`forget`, `prune`, `check`, `snapshots`, `ls`, `restore`, `dump`) through
+`gevent.subprocess`, and reads its `--json` output line by line
+(`app/services/restic_client.py`). The repository location, its password and
+any server login go only into the child's environment, never its command line,
+logs or a run's saved settings. A repository on an rclone remote makes restic
+start the same rclone binary, with the same remotes. The app refuses restic
+older than 0.20.0; the Docker image and the Windows app ship 0.20.0, and the
+Dashboard shows the version next to rclone's.
 
 Key design rules:
 
@@ -373,6 +500,15 @@ Key design rules:
 - **Gunicorn runs with `workers = 1`.** The in-memory `_active_runs` dict and
   the APScheduler monitor must live in a single process (see
   `gunicorn.conf.py`).
+- **restic runs are tracked apart from rclone's,** in `ResticRunner.active`,
+  never in `_active_runs`. Each repository has an in-memory gate
+  (`repo_gate.py`): backups, restores and downloads share it, while forget,
+  prune and check take it alone, one at a time. Maintenance waits for running
+  backups, new backups wait for maintenance, and a task that has waited 6
+  hours gives up until the next 15-minute maintenance tick.
+- **restic children don't outlive the server.** On restart, a backup that was
+  running is marked interrupted (and resumed if the job auto-resumes), and the
+  app removes the stale locks it left with a plain `restic unlock`.
 
 ### How a run works
 
@@ -388,6 +524,15 @@ Key design rules:
    active, then finalizes completed runs and writes their final stats
 5. Auto-resume (if enabled) re-dispatches orphaned and failed runs
 
+A restic backup takes the same first step, then `ResticRunner` checks the
+source folders (holding the run if one is missing or empty), waits if
+maintenance holds the repository, and starts `restic backup --json` with the
+job's tags, excludes and the bandwidth limit in force at that moment. A
+greenlet reads its progress for SSE and its errors into the failure list. When
+restic exits, the run is `completed` (exit 3, some files unreadable, is still
+`completed` with a health warning) or `failed` with the reason, and a scoped
+`forget` for the job is queued on the repository.
+
 ### Project structure
 
 ```
@@ -396,7 +541,7 @@ app/
 ├── auth.py               # Login (password / proxy / none), sessions, lockout, secret key
 ├── config.py             # Env-based config (SECRET_KEY, AUTH_MODE, TIMEZONE, RCLONE_RC_URL, ...)
 ├── extensions.py         # SQLAlchemy instance
-├── models.py             # Job, Schedule, RunHistory, RunError, BandwidthRule, AppSetting (SQLite)
+├── models.py             # Job, Schedule, RunHistory, RunError, BandwidthRule, AppSetting, Repository, Restore, RepoTask (SQLite)
 ├── rclone_client.py      # HTTP wrapper for rclone RC API
 ├── routes/
 │   ├── health.py         # GET /api/health: backup health as JSON
@@ -405,6 +550,8 @@ app/
 │   ├── schedules.py      # Cron schedule CRUD, enable/disable, cron_text filter
 │   ├── history.py        # Run list (filters, paging) and run detail
 │   ├── run_errors.py     # Per-run failure list (JSON, paged), summary, CSV export
+│   ├── repositories.py   # restic repositories: add, test, create, edit, password, maintenance
+│   ├── snapshots.py      # Snapshot lists, browse, restore, restores list, download
 │   ├── sse.py            # SSE endpoint; polls rclone directly (no background thread)
 │   └── settings.py       # Remotes, bandwidth rules, notification and heartbeat settings
 ├── services/
@@ -416,21 +563,32 @@ app/
 │   ├── extra_flags.py    # Command-line flags <-> rclone _config keys, checked against options/info
 │   ├── health.py         # Backup health rules, dashboard verdict, 7-day success rate
 │   ├── job_runner.py     # Core orchestration: start/stop jobs, safety checks, finalize runs
+│   ├── maintenance.py    # restic retention (forget), prune, check, and the 15-minute tick
 │   ├── notifier.py       # Notifications (Apprise) and the heartbeat ping
 │   ├── remotes.py        # Creating rclone remotes from the GUI, including OAuth sign-in
+│   ├── repo_gate.py      # Per-repository gate: backups share, maintenance runs alone
+│   ├── repositories.py   # Repository form parsing, connection test wording, status
+│   ├── restic_client.py  # Builds and runs restic commands, parses --json, maps exit codes
+│   ├── restic_jobs.py    # restic job fields: sources, retention, extra flags, snapshot tag
+│   ├── restic_process.py # Starting and stopping restic (per-run Job Objects on Windows)
+│   ├── restic_runner.py  # restic backups: preflight holds, progress, finish, stop
+│   ├── restores.py       # Restores from a snapshot, with a preview before replacing files
 │   ├── run_errors.py     # Turns rclone transfer errors into stored, grouped failures
 │   ├── scheduler_service.py  # APScheduler cron triggers and skipped-run records
+│   ├── secrets_store.py  # Encrypts repository passwords with a separate key file
+│   ├── snapshots.py      # Snapshot and directory listings (cached), download streams
 │   └── suspects.py       # Suggests folders to exclude while a run is in progress
 ├── security.py           # Cross-site POST and ALLOWED_HOSTS checks
 ├── templates/            # Jinja2, Bootstrap 5 (themed via data-theme)
 └── static/               # CSS, vendored Bootstrap, vanilla JS (SSE, job form, failures, themes)
 desktop/                  # Windows app: WebView2 window, tray icon, rclone supervisor
-packaging/                # PyInstaller spec, Inno Setup script, build.ps1
-tests/                    # pytest suite (no rclone needed)
+docs/restic-remote.md     # Guide: rest-server, Raspberry Pi, moving a repository, Tailscale
+packaging/                # PyInstaller spec, Inno Setup script, build.ps1, fetch_rclone.py, fetch_restic.py
+tests/                    # pytest suite (no rclone needed; a fake restic stands in for restic)
 ```
 
 Tech stack: Flask 3.1, SQLAlchemy (SQLite), APScheduler 3.10, Apprise
-(notifications), Gunicorn + gevent, Bootstrap 5 (vendored, no CDN) and vanilla
+(notifications), cryptography (repository passwords), Gunicorn + gevent, Bootstrap 5 (vendored, no CDN) and vanilla
 JS (no build tools). The Windows app adds pywebview, pystray, Pillow and
 PyInstaller.
 
@@ -463,6 +621,10 @@ PyInstaller.
   `BIND_ADDRESS`.
 - The rclone RC API listens on loopback inside the container only, behind a
   per-start password.
+- restic repository passwords and server logins are stored encrypted, under a
+  key in `restic.key` beside the database. A copy of the database alone doesn't
+  reveal them; anyone with the whole data folder can read them. Any user of the
+  app can see a repository's password with **Show password**.
 
 Found a security problem? Open an issue, or contact the maintainer in private
 for anything sensitive.
@@ -475,8 +637,11 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests use an in-memory SQLite database and a fake rclone client, and start
-no background scheduler threads (`BACKGROUND_TASKS_ENABLED = False`). CI runs
+The tests use an in-memory SQLite database, a fake rclone client and a fake
+restic (`tests/fake_restic.py`, a script that replays canned output), and start
+no background scheduler threads (`BACKGROUND_TASKS_ENABLED = False`).
+`tests/test_restic_integration.py` runs the real restic against a temporary
+repository, and skips itself when restic isn't installed. CI runs
 the test suite and a Docker build on every push and pull request.
 
 Gotchas:

@@ -1,0 +1,15 @@
+{# Shown where repositories are managed when restic can't be used. Needs `restic`. #}
+{% if not restic.ok %}
+<div class="alert alert-warning d-flex gap-2 align-items-start" role="alert">
+    <i class="bi bi-exclamation-triangle-fill" aria-hidden="true"></i>
+    <div>
+        {% if restic.problem == 'too_old' %}
+            <strong>{{ restic.detail }}</strong>
+        {% else %}
+            <strong>restic not found.</strong>
+        {% endif %}
+        Repositories can't be tested or created until restic 0.20.0 or newer is installed.
+        {% if desktop_mode %}Reinstall the app to get the bundled copy.{% else %}The Docker image includes it; rebuild the image, or set <code>RESTIC_BINARY</code> to its path.{% endif %}
+    </div>
+</div>
+{% endif %}

@@ -13,6 +13,9 @@ if (-not (Test-Path $python)) { $python = "python" }
 & $python packaging\fetch_rclone.py
 if ($LASTEXITCODE -ne 0) { throw "Downloading rclone failed" }
 
+& $python packaging\fetch_restic.py
+if ($LASTEXITCODE -ne 0) { throw "Downloading restic failed" }
+
 & $python -m PyInstaller packaging\rclone-gui.spec --noconfirm --distpath dist --workpath build
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed" }
 

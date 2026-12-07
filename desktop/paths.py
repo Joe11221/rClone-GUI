@@ -51,6 +51,19 @@ def rclone_binary():
     raise FileNotFoundError("rclone.exe not found")
 
 
+def restic_binary():
+    """The bundled restic, or None: the app still runs, backups to restic don't."""
+    candidates = [
+        resource_dir() / "bin" / "restic.exe",
+        resource_dir() / "packaging" / "bin" / "restic.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    on_path = shutil.which("restic")
+    return Path(on_path) if on_path else None
+
+
 def app_command(*args):
     """The command line that re-launches this app with the given arguments."""
     if is_frozen():

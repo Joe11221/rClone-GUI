@@ -1,0 +1,10 @@
+{# Status badge for restore `r`. #}
+{% if r.status == 'running' %}
+<span class="badge bg-primary"><i class="bi bi-arrow-repeat" aria-hidden="true"></i> Running</span>
+{% elif r.status == 'completed' %}
+<span class="badge bg-success"><i class="bi bi-check-lg" aria-hidden="true"></i> Restored</span>
+{% elif r.status == 'stopped' %}
+<span class="badge bg-warning text-dark"><i class="bi bi-stop-fill" aria-hidden="true"></i> Stopped</span>
+{% else %}
+<span class="badge bg-danger"><i class="bi bi-x-lg" aria-hidden="true"></i> Failed</span>
+{% endif %}

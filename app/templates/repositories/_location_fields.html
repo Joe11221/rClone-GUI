@@ -1,0 +1,121 @@
+{# Where a repository is: the kind picker and each kind's fields.
+   Needs `values`, `kinds`, `kind_labels`, `remotes`, `is_windows`; `repo` when editing. #}
+<fieldset class="mb-3">
+    <legend class="form-label fs-6">Where is the repository?</legend>
+    <div class="d-flex flex-wrap gap-2" role="radiogroup">
+        {% for kind in kinds %}
+        <input type="radio" class="btn-check" name="kind" id="kind-{{ kind }}" value="{{ kind }}"
+               autocomplete="off" {% if values.kind == kind %}checked{% endif %}>
+        <label class="btn btn-outline-secondary" for="kind-{{ kind }}">
+            <i class="bi bi-{{ {'local': 'hdd', 'rest': 'hdd-network', 'rclone': 'cloud', 'custom': 'sliders'}[kind] }}" aria-hidden="true"></i>
+            {{ kind_labels[kind] }}
+        </label>
+        {% endfor %}
+    </div>
+</fieldset>
+
+<div class="repo-kind-fields" data-kind="local">
+    <label for="local_path" class="form-label">Folder</label>
+    <div class="input-group">
+        <input type="text" class="form-control font-monospace" id="local_path" name="local_path"
+               value="{{ values.local_path }}" aria-describedby="local_path-help"
+               placeholder="{{ 'D:\\Backups\\restic' if is_windows else '/repos/restic' }}">
+        <button type="button" class="btn btn-outline-secondary"
+                onclick="openBrowser('local_path', {localOnly: true})"
+                aria-label="Browse for the repository folder" title="Browse folders">
+            <i class="bi bi-folder2-open" aria-hidden="true"></i>
+        </button>
+    </div>
+    <div class="form-text" id="local_path-help">
+        A folder on this machine or a disk mounted on it, such as a ZFS dataset or a USB drive.
+        Keep it outside the folders you back up.
+    </div>
+</div>
+
+<div class="repo-kind-fields" data-kind="rest">
+    <div class="mb-3">
+        <label for="rest_url" class="form-label">Server address</label>
+        <input type="text" inputmode="url" class="form-control font-monospace" id="rest_url" name="rest_url"
+               value="{{ values.rest_url }}" placeholder="http://pi:8000/home/" aria-describedby="rest_url-help">
+        <div class="form-text" id="rest_url-help">
+            The address of a restic rest-server, including the repository's path.
+            Plain http is fine over Tailscale or another VPN.
+        </div>
+    </div>
+    <div class="row g-3 mb-3">
+        <div class="col-md-6">
+            <label for="rest_username" class="form-label">Username</label>
+            <input type="text" class="form-control" id="rest_username" name="rest_username"
+                   value="{{ values.rest_username }}" autocomplete="off">
+        </div>
+        <div class="col-md-6">
+            <label for="rest_password" class="form-label">Server password</label>
+            <input type="password" class="form-control" id="rest_password" name="rest_password"
+                   autocomplete="new-password" aria-describedby="rest_password-help">
+            <div class="form-text" id="rest_password-help">
+                {% if repo and repo.kind == 'rest' %}Leave blank to keep the saved one.{% else %}The rest-server login, not the repository password.{% endif %}
+            </div>
+        </div>
+    </div>
+    <div class="form-check">
+        <input class="form-check-input" type="checkbox" id="append_only" name="append_only" value="1"
+               aria-describedby="append_only-help" {% if values.append_only %}checked{% endif %}>
+        <label class="form-check-label" for="append_only">Append-only server</label>
+        <div class="form-text" id="append_only-help">
+            The server refuses deletes, which protects backups from ransomware. Old snapshots then
+            have to be cleaned up on the server itself.
+        </div>
+    </div>
+</div>
+
+<div class="repo-kind-fields" data-kind="rclone">
+    <div class="row g-3">
+        <div class="col-md-5">
+            <label for="rclone_remote" class="form-label">Remote</label>
+            <select class="form-select font-monospace" id="rclone_remote" name="rclone_remote">
+                <option value="">Choose a remote</option>
+                {% for remote in remotes %}
+                <option value="{{ remote }}" {% if values.rclone_remote == remote %}selected{% endif %}>{{ remote }}</option>
+                {% endfor %}
+                {% if values.rclone_remote and values.rclone_remote not in remotes %}
+                <option value="{{ values.rclone_remote }}" selected>{{ values.rclone_remote }}</option>
+                {% endif %}
+            </select>
+        </div>
+        <div class="col-md-7">
+            <label for="rclone_path" class="form-label">Folder on the remote</label>
+            <input type="text" class="form-control font-monospace" id="rclone_path" name="rclone_path"
+                   value="{{ values.rclone_path }}" placeholder="restic">
+        </div>
+    </div>
+    <div class="form-text">
+        restic reaches the remote through this app's rclone and its remotes.
+        <span id="rclone-remotes-none"{% if remotes %} hidden{% endif %}>No remotes yet.</span>
+        <a href="{{ url_for('settings.new_remote') }}" target="_blank" rel="noopener">Add a remote<span class="visually-hidden"> (opens in a new tab)</span></a>,
+        then <button type="button" class="btn btn-link btn-sm p-0 align-baseline" id="rclone-remotes-refresh"
+                data-url="{{ url_for('repositories.list_remotes') }}">refresh the list</button>.
+    </div>
+</div>
+
+<div class="repo-kind-fields" data-kind="custom">
+    <div class="mb-3">
+        <label for="custom_location" class="form-label">Repository location</label>
+        <input type="text" class="form-control font-monospace" id="custom_location" name="custom_location"
+               value="{{ values.custom_location }}" placeholder="s3:s3.amazonaws.com/bucket/restic"
+               aria-describedby="custom_location-help">
+        <div class="form-text" id="custom_location-help">
+            Any location restic understands, as you would pass to <code>--repo</code>.
+            <a href="https://restic.readthedocs.io/en/stable/030_preparing_a_new_repo.html" target="_blank" rel="noopener">Formats</a>.
+        </div>
+    </div>
+    <label for="custom_env" class="form-label">Environment variables</label>
+    <textarea class="form-control font-monospace" id="custom_env" name="custom_env" rows="3"
+              placeholder="AWS_ACCESS_KEY_ID=...&#10;AWS_SECRET_ACCESS_KEY=..."
+              aria-describedby="custom_env-help">{{ values.custom_env }}</textarea>
+    <div class="form-text" id="custom_env-help">
+        One NAME=value per line, for the storage's credentials. Stored encrypted.
+        {% if repo and repo.kind == 'custom' and env_names %}
+        Saved: <span class="font-monospace">{{ env_names|join(', ') }}</span>. Leave blank to keep them.
+        {% endif %}
+    </div>
+</div>

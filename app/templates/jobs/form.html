@@ -14,6 +14,7 @@
 
 {% block content %}
 {% set dest_label = f.destination or 'the destination' %}
+{% set is_restic = f.engine == 'restic' %}
 <div class="row justify-content-center">
     <div class="col-lg-8">
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
@@ -22,26 +23,88 @@
                 {{ 'Edit' if job else 'Create' }} Job
             </h1>
             {% if job %}
+            <div class="d-flex flex-wrap gap-2">
+            {% if job.is_restic %}
+            <a href="{{ url_for('snapshots.job_snapshots', job_id=job.id) }}" class="btn btn-outline-secondary">
+                <i class="bi bi-camera" aria-hidden="true"></i> Snapshots
+            </a>
+            {% endif %}
             <form method="post" action="{{ url_for('jobs.dry_run_job', job_id=job.id) }}">
                 <button type="submit" class="btn btn-outline-secondary"
                         title="Run with --dry-run: shows what would change, changes nothing">
                     <i class="bi bi-eye" aria-hidden="true"></i> Dry run
                 </button>
             </form>
+            </div>
             {% endif %}
         </div>
 
-        <form method="post" id="job-form">
+        {% if errors %}
+        {% set error_fields = {
+            'name': ('name', 'Job name'),
+            'source_paths': ('source_path_1', 'Folders to back up'),
+            'repository_id': ('repository_id', 'Repository'),
+            'retention': ('keep_recommended', 'Snapshots to keep'),
+            'restic_flags': ('restic_flags', 'Extra backup flags'),
+            'extra_flags': ('extra_flags', 'Extra flags'),
+            'schedule_cron': ('schedule_cron', 'Schedule'),
+        } %}
+        <div class="alert alert-danger" id="form-errors" role="alert" tabindex="-1" aria-labelledby="form-errors-title">
+            <h2 class="h6" id="form-errors-title">The job wasn't saved. Fix {{ 'this' if errors|length == 1 else 'these' }} first:</h2>
+            <ul class="mb-0 ps-3">
+                {% for key, messages in errors.items() %}
+                {% set target = error_fields.get(key, (key, key)) %}
+                {% for message in (messages if messages is not string else [messages]) %}
+                <li><a href="#{{ target[0] }}" class="alert-link">{{ target[1] }}</a>: {{ message }}</li>
+                {% endfor %}
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+
+        <form method="post" id="job-form" data-engine="{{ f.engine }}">
             <div class="card mb-3">
                 <div class="card-header"><h2 class="h6 mb-0">Basics</h2></div>
                 <div class="card-body">
                     <div class="mb-3">
                         <label for="name" class="form-label">Job Name</label>
-                        <input type="text" class="form-control" id="name" name="name"
+                        <input type="text" class="form-control{{ ' is-invalid' if errors.get('name') }}" id="name" name="name"
                                value="{{ f.name }}" required
                                placeholder="e.g., Full Backup to pCloud">
+                        {{ field_errors('name') }}
                     </div>
 
+                    {% if job %}
+                    <p class="mb-3">
+                        <span class="text-muted">Kind:</span>
+                        {{ 'restic backup' if is_restic else 'rclone sync, copy or move' }}
+                        <span class="small text-muted">(can't be changed after the job is created)</span>
+                    </p>
+                    {% else %}
+                    <fieldset class="mb-3 jf-types" id="engine-group">
+                        <legend class="form-label fs-6">What kind of job is this?</legend>
+                        <div class="jf-type-grid jf-engine-grid">
+                            <label class="jf-type" for="engine_rclone">
+                                <input type="radio" class="form-check-input" name="engine" id="engine_rclone"
+                                       value="rclone" {{ 'checked' if not is_restic }}>
+                                <span class="jf-type-body">
+                                    <span class="jf-type-name">rclone sync, copy or move</span>
+                                    <span class="jf-type-note">Transfers files between folders and remotes. The destination holds plain files.</span>
+                                </span>
+                            </label>
+                            <label class="jf-type" for="engine_restic">
+                                <input type="radio" class="form-check-input" name="engine" id="engine_restic"
+                                       value="restic" {{ 'checked' if is_restic }}>
+                                <span class="jf-type-body">
+                                    <span class="jf-type-name">restic backup</span>
+                                    <span class="jf-type-note">Saves versioned, encrypted snapshots of folders in a repository. You can go back to any of them.</span>
+                                </span>
+                            </label>
+                        </div>
+                    </fieldset>
+                    {% endif %}
+
+                    <fieldset class="jf-section" data-engine-section="rclone" {% if is_restic %}disabled hidden{% endif %}>
                     <div class="row">
                         <div class="col-md-5 mb-3">
                             <label for="source" class="form-label">Source</label>
@@ -139,6 +202,9 @@
                             <span id="preview_deletes_off" hidden>It has no effect while the delete limit is -1.</span>
                         </div>
                     </fieldset>
+                    </fieldset>
+
+                    {% include "jobs/_restic_fields.html" %}
                 </div>
             </div>
 
@@ -211,6 +277,21 @@
                 </div>
             </div>
 
+            {% set bw_block %}
+                    <div id="bw-block">
+                    <h3 class="h6 text-muted mb-3 mt-4">Bandwidth limits</h3>
+                    <p class="text-muted small">
+                        Cap this job's speed on chosen days and times. Leave empty for no job-specific limit.
+                        Limits from Settings also apply, and the lowest one wins.
+                        <span data-engine-note="restic" {% if not is_restic %}hidden{% endif %}>A backup takes the limit in force when it starts and keeps it until it ends.</span>
+                    </p>
+                    {% with bw_rules=bandwidth_rules, bw_scoped=false, bw_remotes=[] %}
+                        {% include "partials/bandwidth_editor.html" %}
+                    {% endwith %}
+                    </div>
+            {% endset %}
+
+            <fieldset class="jf-section" data-engine-section="rclone" {% if is_restic %}disabled hidden{% endif %}>
             <details class="card mb-3 jf-advanced" id="advanced" {% if advanced_open %}open{% endif %}>
                 <summary class="card-header d-flex align-items-center gap-2">
                     <i class="bi bi-chevron-right jf-chevron" aria-hidden="true"></i>
@@ -292,14 +373,7 @@
                         </div>
                     </div>
 
-                    <h3 class="h6 text-muted mb-3 mt-4">Bandwidth limits</h3>
-                    <p class="text-muted small">
-                        Cap this job's speed on chosen days and times. Leave empty for no job-specific limit.
-                        Limits from Settings also apply, and the lowest one wins.
-                    </p>
-                    {% with bw_rules=bandwidth_rules, bw_scoped=false, bw_remotes=[] %}
-                        {% include "partials/bandwidth_editor.html" %}
-                    {% endwith %}
+                    <div class="bw-home" data-bw-home="rclone">{% if not is_restic %}{{ bw_block }}{% endif %}</div>
 
                     <h3 class="h6 text-muted mb-3 mt-4">Filters</h3>
                     <div class="mb-3">
@@ -327,6 +401,9 @@
                     </div>
                 </div>
             </details>
+            </fieldset>
+
+            {% include "jobs/_restic_advanced.html" %}
 
             <div class="d-flex justify-content-between">
                 <a href="{{ url_for('jobs.list_jobs') }}" class="btn btn-outline-secondary">Cancel</a>
@@ -338,199 +415,12 @@
     </div>
 </div>
 
-<!-- Directory Browse Modal -->
-<div class="modal fade" id="browseModal" tabindex="-1" aria-labelledby="browseModalTitle" aria-hidden="true">
-    <div class="modal-dialog modal-lg">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2 class="modal-title h5" id="browseModalTitle">
-                    <i class="bi bi-folder2-open me-2" aria-hidden="true"></i>Browse Directory
-                </h2>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body">
-                <!-- Start picker: shown when no path is active -->
-                <div id="browse-start">
-                    <p class="text-muted mb-2 small">Choose a starting location:</p>
-                    <div class="list-group" id="browse-start-list"></div>
-                </div>
-                <!-- Directory navigator -->
-                <div id="browse-nav" style="display:none">
-                    <div class="d-flex align-items-center mb-3 gap-2 flex-wrap">
-                        <button type="button" class="btn btn-sm btn-outline-secondary" id="browse-back-btn" onclick="goBack()">
-                            <i class="bi bi-arrow-left"></i> Up
-                        </button>
-                        <code id="browse-path" class="flex-grow-1 text-break small"></code>
-                    </div>
-                    <div id="browse-list" class="list-group" style="max-height:360px;overflow-y:auto;"></div>
-                </div>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-primary" id="browse-select-btn"
-                        onclick="selectCurrent()" style="display:none">
-                    <i class="bi bi-check-lg me-1"></i>Select this folder
-                </button>
-            </div>
-        </div>
-    </div>
-</div>
+{% include "partials/browse_modal.html" %}
 {% endblock %}
 
 {% block scripts %}
 <script src="{{ url_for('static', filename='js/bandwidth.js') }}"></script>
-<script>
-const availableRemotes = {{ remotes | tojson }};
-const isWindows = {{ is_windows | tojson }};
-const localRoots = {{ local_roots | tojson }};
-let browseTarget = null;
-let currentBrowsePath = null;
-
-function escapeHtml(str) {
-    return String(str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-}
-
-function openBrowser(targetId) {
-    browseTarget = targetId;
-    bootstrap.Modal.getOrCreateInstance(document.getElementById('browseModal')).show();
-    const currentVal = document.getElementById(targetId).value.trim();
-    if (currentVal) {
-        fetchDirs(currentVal);
-    } else {
-        showStartPicker();
-    }
-}
-
-function browseRemote(targetId, remoteName) {
-    browseTarget = targetId;
-    bootstrap.Modal.getOrCreateInstance(document.getElementById('browseModal')).show();
-    fetchDirs(remoteName + ':');
-}
-
-function showStartPicker() {
-    currentBrowsePath = null;
-    document.getElementById('browse-start').style.display = '';
-    document.getElementById('browse-nav').style.display = 'none';
-    document.getElementById('browse-select-btn').style.display = 'none';
-
-    const list = document.getElementById('browse-start-list');
-    let html = '';
-    for (const root of localRoots) {
-        html += `
-        <button type="button" class="list-group-item list-group-item-action py-2"
-                data-browse-path="${escapeHtml(root)}">
-            <i class="bi bi-hdd me-2 text-primary"></i>${escapeHtml(root)} &nbsp;<span class="text-muted small">(${isWindows ? 'local drive' : 'local filesystem root'})</span>
-        </button>`;
-    }
-    for (const r of availableRemotes) {
-        html += `
-        <button type="button" class="list-group-item list-group-item-action py-2"
-                data-browse-path="${escapeHtml(r + ':')}">
-            <i class="bi bi-cloud me-2 text-primary"></i>${escapeHtml(r)}: &nbsp;<span class="text-muted small">(remote)</span>
-        </button>`;
-    }
-    if (!availableRemotes.length) {
-        html += `<div class="text-muted small p-2">No remotes configured yet. <a href="{{ url_for('settings.new_remote') }}">Add one</a>.</div>`;
-    }
-    list.innerHTML = html;
-    list.querySelectorAll('[data-browse-path]').forEach(btn => {
-        btn.addEventListener('click', () => fetchDirs(btn.dataset.browsePath));
-    });
-}
-
-function fetchDirs(path) {
-    currentBrowsePath = path;
-    document.getElementById('browse-start').style.display = 'none';
-    document.getElementById('browse-nav').style.display = '';
-    document.getElementById('browse-path').textContent = path;
-    document.getElementById('browse-select-btn').style.display = '';
-    document.getElementById('browse-list').innerHTML =
-        '<div class="text-muted py-3 text-center"><span class="spinner-border spinner-border-sm me-2"></span>Loading…</div>';
-
-    fetch('/jobs/api/browse?path=' + encodeURIComponent(path))
-        .then(r => r.json())
-        .then(data => {
-            if (data.error) {
-                document.getElementById('browse-list').innerHTML =
-                    `<div class="text-danger p-2"><i class="bi bi-exclamation-triangle me-2"></i>${escapeHtml(data.error)}</div>`;
-                return;
-            }
-            renderDirs(data.dirs);
-        })
-        .catch(err => {
-            document.getElementById('browse-list').innerHTML =
-                `<div class="text-danger p-2"><i class="bi bi-exclamation-triangle me-2"></i>Request failed: ${escapeHtml(String(err))}</div>`;
-        });
-}
-
-function renderDirs(dirs) {
-    const list = document.getElementById('browse-list');
-    if (!dirs.length) {
-        list.innerHTML = '<div class="text-muted p-3 text-center small">No subdirectories found</div>';
-        return;
-    }
-    list.innerHTML = dirs.map(dir =>
-        `<button type="button" class="list-group-item list-group-item-action py-2"
-                 data-dir-name="${escapeHtml(dir)}">
-            <i class="bi bi-folder me-2 text-primary"></i>${escapeHtml(dir)}
-        </button>`
-    ).join('');
-    list.querySelectorAll('[data-dir-name]').forEach(btn => {
-        btn.addEventListener('click', () => navigateInto(btn.dataset.dirName));
-    });
-}
-
-// Split a path into the part that can't be navigated above and its folders.
-function splitPath(path) {
-    const normalized = isWindows ? path.replace(/\\/g, '/') : path;
-    let root;
-    let rest;
-    if (isWindows && /^[A-Za-z]:(\/|$)/.test(normalized)) {
-        root = normalized.substring(0, 2) + '/';
-        rest = normalized.substring(2);
-    } else if (isWindows && normalized.startsWith('//')) {
-        const segments = normalized.split('/').filter(Boolean);
-        root = '//' + segments.slice(0, 2).join('/') + '/';
-        rest = segments.slice(2).join('/');
-    } else if (normalized.includes(':')) {
-        const colonIdx = normalized.indexOf(':');
-        root = normalized.substring(0, colonIdx + 1);
-        rest = normalized.substring(colonIdx + 1);
-    } else {
-        root = '/';
-        rest = normalized;
-    }
-    return { root, parts: rest.split('/').filter(Boolean) };
-}
-
-function navigateInto(dirName) {
-    const { root, parts } = splitPath(currentBrowsePath);
-    fetchDirs(root + [...parts, dirName].join('/'));
-}
-
-function goBack() {
-    const path = currentBrowsePath;
-    if (!path) { showStartPicker(); return; }
-
-    const { root, parts } = splitPath(path);
-    if (!parts.length) {
-        showStartPicker();
-    } else {
-        parts.pop();
-        fetchDirs(root + parts.join('/'));
-    }
-}
-
-function selectCurrent() {
-    if (!currentBrowsePath) return;
-    document.getElementById(browseTarget).value = currentBrowsePath;
-    bootstrap.Modal.getInstance(document.getElementById('browseModal')).hide();
-}
-</script>
+<script src="{{ url_for('static', filename='js/browse.js') }}"></script>
 <script src="{{ url_for('static', filename='js/cronbuilder.js') }}"></script>
 <script src="{{ url_for('static', filename='js/jobform.js') }}"></script>
 {% endblock %}

@@ -15,14 +15,18 @@ from flask import (
 )
 
 from app.extensions import db
-from app.models import Job, Schedule
-from app.services import bandwidth, extra_flags
+from app.models import Job, Repository, Schedule
+from app.services import bandwidth, extra_flags, restic_jobs
 from app.services.cron_trigger import cron_trigger
 from app.services.job_runner import JobAlreadyRunning
 
 jobs_bp = Blueprint("jobs", __name__)
 
 _WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:(/|$)")
+# How rclone reports listing a folder that isn't there.
+_MISSING_DIR = re.compile(
+    r"directory not found|cannot find the (path|file)|no such file or directory", re.I
+)
 
 
 def _split_browse_path(path, windows=os.name == "nt"):
@@ -111,6 +115,9 @@ def _parse_bandwidth_rules(form):
 # Form fields that live inside the collapsed "Advanced rclone options" section,
 # so a validation error on one of them opens it.
 ADVANCED_FIELDS = {"extra_flags"}
+# The same for "Advanced restic options".
+RESTIC_ADVANCED_FIELDS = {"restic_flags"}
+ENGINES = ("rclone", "restic")
 
 _TEXT_FIELDS = (
     "name", "source", "destination", "sync_type", "transfers", "checkers",
@@ -118,6 +125,51 @@ _TEXT_FIELDS = (
     "compare_method", "max_delete", "max_age_hours", "max_retries",
     "retry_delay_seconds", "excludes", "extra_flags", "schedule_cron",
 )
+
+
+def _engine_of(job, form=None):
+    """The job's engine: fixed once it exists, else what the form chose."""
+    if job is not None and job.id is not None:
+        return job.engine or "rclone"
+    chosen = (form or {}).get("engine") or "rclone"
+    return chosen if chosen in ENGINES else "rclone"
+
+
+def _restic_values(job=None, form=None):
+    """The restic fields of the job form, like _form_values."""
+    if form is not None:
+        options = {
+            key: key in form for key in Job.RESTIC_OPTION_DEFAULTS
+        }
+        return {
+            "source_paths": [p for p in form.getlist("source_paths")] or [""],
+            "repository_id": form.get("repository_id", type=int),
+            "keep_preset": form.get("keep_preset") or "recommended",
+            **{name: form.get(name, "") for name in Job.RETENTION_FIELDS},
+            "restic_flags": form.get("restic_flags", ""),
+            "restic_excludes": form.get("restic_excludes", ""),
+            **options,
+        }
+    if job is not None and job.is_restic:
+        retention = {name: getattr(job, name) for name in Job.RETENTION_FIELDS}
+        return {
+            "source_paths": job.get_source_paths() or [""],
+            "repository_id": job.repository_id,
+            "keep_preset": restic_jobs.retention_preset(retention),
+            **{name: "" if value is None else value for name, value in retention.items()},
+            "restic_flags": restic_jobs.format_flags(job.get_restic_flags()),
+            "restic_excludes": "\n".join(job.get_excludes()),
+            **job.get_restic_options(),
+        }
+    return {
+        "source_paths": [""],
+        "repository_id": None,
+        "keep_preset": "recommended",
+        **{name: restic_jobs.DEFAULT_RETENTION.get(name, "") for name in Job.RETENTION_FIELDS},
+        "restic_flags": "",
+        "restic_excludes": "",
+        **Job.RESTIC_OPTION_DEFAULTS,
+    }
 
 
 def _form_values(job=None, form=None):
@@ -130,9 +182,13 @@ def _form_values(job=None, form=None):
             "preview_deletes": "preview_deletes" in form,
             "auto_resume": "auto_resume" in form,
             "schedule_enabled": "schedule_enabled" in form,
+            "engine": _engine_of(job, form),
+            **_restic_values(form=form),
         }
     schedule = job.schedule if job else None
     return {
+        "engine": _engine_of(job),
+        **_restic_values(job),
         "name": job.name if job else "",
         "source": job.source if job else "",
         "destination": job.destination if job else "",
@@ -155,7 +211,7 @@ def _form_values(job=None, form=None):
         "auto_resume": bool(job.auto_resume) if job else False,
         "max_retries": job.max_retries if job else 3,
         "retry_delay_seconds": job.retry_delay_seconds if job else 60,
-        "excludes": "\n".join(job.get_excludes()) if job else "",
+        "excludes": "\n".join(job.get_excludes()) if job and not job.is_restic else "",
         "extra_flags": _saved_flags_text(job),
         "schedule_cron": schedule.cron_expression if schedule else "",
         "schedule_enabled": schedule.enabled if schedule else True,
@@ -164,7 +220,7 @@ def _form_values(job=None, form=None):
 
 def _saved_flags_text(job):
     """The job's saved extra options as flag lines."""
-    saved = job.get_extra_flags() if job else {}
+    saved = job.get_extra_flags() if job and not job.is_restic else {}
     if not saved:
         return ""
     try:
@@ -195,7 +251,11 @@ def _render_form(job, values, errors=None, rules=None, status=200):
         f=values,
         errors=errors,
         advanced_open=bool(ADVANCED_FIELDS & set(errors)),
+        restic_advanced_open=bool(RESTIC_ADVANCED_FIELDS & set(errors)),
         remotes=_available_remotes(),
+        repositories=Repository.query.order_by(Repository.name).all(),
+        retention_labels=restic_jobs.RETENTION_LABELS,
+        retention_text=restic_jobs.describe_retention,
         bandwidth_rules=rules,
         schedule_tz=str(timezone) if timezone else "the server's local time",
         **_browser_context(),
@@ -269,10 +329,70 @@ def _apply_schedule(job, cron, enabled):
         svc.remove_schedule(sched.id)
 
 
+def _parse_restic(form, job):
+    """(values to set on the job, errors) for a restic job's own fields."""
+    errors = {}
+    values = {}
+    try:
+        values["source_paths"] = restic_jobs.parse_sources(form.getlist("source_paths"))
+    except restic_jobs.ResticFormError as exc:
+        errors["source_paths"] = str(exc)
+    repo = None
+    repo_id = form.get("repository_id", type=int)
+    if repo_id is not None:
+        repo = db.session.get(Repository, repo_id)
+    if repo is None:
+        errors["repository_id"] = "Choose the repository to back up to."
+    values["repository"] = repo
+    if repo is not None and repo.kind == "local" and "source_paths" in values:
+        from app.services.restic_runner import overlap_reason
+
+        for path in values["source_paths"]:
+            reason = overlap_reason(path, repo)
+            if reason:
+                errors["source_paths"] = reason
+                break
+    try:
+        values["retention"] = restic_jobs.parse_retention(form)
+    except restic_jobs.ResticFormError as exc:
+        errors["retention"] = str(exc)
+    flags, flag_errors = restic_jobs.parse_flags(form.get("restic_flags", ""))
+    if flag_errors:
+        errors["restic_flags"] = flag_errors
+    values["flags"] = flags
+    options = {key: key in form for key in Job.RESTIC_OPTION_DEFAULTS}
+    if os.name == "nt":
+        options["one_file_system"] = False  # restic doesn't support it on Windows
+    values["options"] = options
+    values["excludes"] = [
+        p.strip() for p in form.get("restic_excludes", "").split("\n") if p.strip()
+    ]
+    return values, errors
+
+
+def _apply_restic(job, values):
+    paths = values["source_paths"]
+    job.engine = "restic"
+    job.source_paths = json.dumps(paths)
+    # Code that expects strings keeps working; the UI shows the repository.
+    job.source = paths[0]
+    job.destination = ""
+    job.repository = values["repository"]
+    for name, value in values["retention"].items():
+        setattr(job, name, value)
+    job.restic_flags = json.dumps(values["flags"])
+    job.restic_options = json.dumps(values["options"])
+    job.exclude_patterns = json.dumps(values["excludes"])
+    if not job.snapshot_tag:
+        job.snapshot_tag = restic_jobs.new_snapshot_tag()
+
+
 def _save_job(job):
     """Validate the posted form and write it to ``job`` (a new, unsaved Job on
     create). Returns a response when the form needs fixing, else None."""
     form = request.form
+    if _engine_of(job, form) == "restic":
+        return _save_restic_job(job)
     excludes = [p.strip() for p in form.get("excludes", "").split("\n") if p.strip()]
     order_by_field, order_by_direction, order_by_mixed_window = _parse_order_by(form)
     try:
@@ -336,10 +456,74 @@ def _save_job(job):
     return None
 
 
+def _save_restic_job(job):
+    """_save_job for a restic backup job."""
+    form = request.form
+    try:
+        rules = _parse_bandwidth_rules(form)
+    except ValueError as exc:
+        flash(str(exc), "danger")
+        if job.id is None:
+            return redirect(url_for("jobs.create_job"))
+        return redirect(url_for("jobs.edit_job", job_id=job.id))
+
+    values, errors = _parse_restic(form, job)
+    cron, cron_error = _parse_schedule(form)
+    if cron_error:
+        errors["schedule_cron"] = cron_error
+    if not form.get("name", "").strip():
+        errors["name"] = "Give the job a name."
+    if errors:
+        try:
+            editor_rules = json.loads(form.get("bandwidth_rules") or "")
+        except ValueError:
+            editor_rules = None
+        return _render_form(
+            job if job.id is not None else None,
+            _form_values(job if job.id is not None else None, form=form),
+            errors,
+            rules=editor_rules,
+            status=400,
+        )
+
+    is_new = job.id is None
+    job.name = form["name"].strip()
+    _apply_restic(job, values)
+    job.max_age_hours = _parse_max_age_hours(form)
+    job.auto_resume = "auto_resume" in form
+    job.max_retries = int(form.get("max_retries", 3))
+    job.retry_delay_seconds = int(form.get("retry_delay_seconds", 60))
+    if rules is not None:
+        bandwidth.replace_rules(rules, job=job)
+    if is_new:
+        db.session.add(job)
+    db.session.commit()
+    _apply_schedule(job, cron, "schedule_enabled" in form)
+    return None
+
+
 @jobs_bp.route("/")
 def list_jobs():
+    from app.services import maintenance
+
     jobs = Job.query.order_by(Job.created_at.desc()).all()
-    return render_template("jobs/list.html", jobs=jobs)
+    forgets = {
+        job.id: maintenance.forget_result(maintenance.latest_forget(job.id))
+        for job in jobs
+        if job.is_restic
+    }
+    # Why a restic job's snapshots can't be deleted along with it, if so.
+    refusals = {
+        job.id: maintenance.delete_snapshots_refusal(job.repository)
+        for job in jobs
+        if job.is_restic and job.repository is not None
+    }
+    return render_template(
+        "jobs/list.html",
+        jobs=jobs,
+        forgets=forgets,
+        refusals={k: v for k, v in refusals.items() if v},
+    )
 
 
 @jobs_bp.route("/create", methods=["GET", "POST"])
@@ -372,10 +556,13 @@ def dry_run_job(job_id):
     job = Job.query.get_or_404(job_id)
     runner = current_app.config["JOB_RUNNER"]
     try:
-        runner.start_job(job, dry_run=True)
-        flash(
-            f"Dry run of '{job.name}' started. Nothing will be changed.", "info"
-        )
+        run = runner.start_job(job, dry_run=True)
+        if run.status == "failed":
+            flash(f"The dry run of '{job.name}' could not start. {run.error_message}", "danger")
+        else:
+            flash(
+                f"Dry run of '{job.name}' started. Nothing will be changed.", "info"
+            )
     except JobAlreadyRunning as e:
         flash(str(e), "warning")
     except Exception as e:
@@ -404,6 +591,10 @@ def browse_dirs():
         )
         return jsonify({"dirs": dirs, "path": path})
     except Exception as e:
+        # A path typed ahead of time (a folder to be created) is normal; the
+        # picker then opens the nearest folder that exists.
+        if _MISSING_DIR.search(str(e)):
+            return jsonify({"error": "This folder doesn't exist.", "missing": True}), 404
         return jsonify({"error": str(e)}), 500
 
 
@@ -411,11 +602,56 @@ def browse_dirs():
 def delete_job(job_id):
     job = Job.query.get_or_404(job_id)
     name = job.name
+    repo = job.repository if job.is_restic else None
+    # A restic job's snapshots stay in the repository unless the user ticked
+    # the box and then confirmed again.
+    forget_task = None
+    if job.is_restic and request.form.get("delete_snapshots") == "1":
+        if request.form.get("confirm_delete_snapshots") != "1":
+            flash(
+                f"Job '{name}' was not deleted. Confirm that its snapshots should be "
+                "deleted too, or untick that box.",
+                "warning",
+            )
+            return redirect(url_for("jobs.list_jobs"))
+        status = current_app.config["RESTIC_CLIENT"].status()
+        if not status["ok"]:
+            flash(f"Job '{name}' was not deleted. restic isn't available: {status['detail']}", "danger")
+            return redirect(url_for("jobs.list_jobs"))
+        try:
+            forget_task = current_app.config["MAINTENANCE"].forget_deleted_job(job)
+        except ValueError as exc:
+            flash(f"Job '{name}' was not deleted. Its snapshots can't be deleted: {exc}", "danger")
+            return redirect(url_for("jobs.list_jobs"))
     # Deleting the row doesn't touch the in-memory scheduler; without this the
     # cron entry would keep firing for a job that no longer exists.
     if job.schedule:
         current_app.config["SCHEDULER_SERVICE"].remove_schedule(job.schedule.id)
+    if job.is_restic and job.snapshot_tag:
+        # Its snapshots stay (unless deleted above): remember whose they were.
+        from app.models import DeletedJob
+
+        record = DeletedJob.query.filter_by(snapshot_tag=job.snapshot_tag).first()
+        if record is None:
+            record = DeletedJob(snapshot_tag=job.snapshot_tag, name=job.name)
+            db.session.add(record)
+        record.name = job.name
+        record.repository_id = job.repository_id
     db.session.delete(job)
     db.session.commit()
-    flash(f"Job '{name}' deleted.", "success")
+    if forget_task is not None:
+        flash(
+            f"Job '{name}' deleted. Its snapshots are being deleted from repository "
+            f"'{repo.name}'; the repository's maintenance history shows when that's done. "
+            "The next prune frees the space they used.",
+            "success",
+        )
+    elif repo is not None:
+        flash(
+            f"Job '{name}' deleted. Its snapshots are kept in repository '{repo.name}', "
+            "under All snapshots.",
+            "success",
+        )
+    else:
+        flash(f"Job '{name}' deleted.", "success")
     return redirect(url_for("jobs.list_jobs"))

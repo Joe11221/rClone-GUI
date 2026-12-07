@@ -28,6 +28,8 @@ function setProgress(bar, pct) {
 
 // Re-fetch this page and swap in the server-rendered sections, so a run that
 // starts or finishes while the page is open shows up without a manual reload.
+let pendingCardRefresh = false;
+
 async function refreshSections() {
     try {
         const response = await fetch(location.href, { headers: { Accept: 'text/html' } });
@@ -72,11 +74,47 @@ function handleRunSetChange(currentIds) {
     }, finished.length ? 1500 : 500);  // let the run record settle before re-reading it
 }
 
-// A run's phase changes (counting deletions, then transferring) without the
-// set of runs changing, so re-read the page while any run is still counting.
+// A run's phase changes (counting deletions, then transferring; waiting for
+// maintenance, then backing up) without the set of runs changing, so re-read
+// the page while any run is in such a phase.
 setInterval(() => {
-    if (document.querySelector('.transfer-item.is-preview')) refreshSections();
+    if (document.querySelector('.transfer-item.is-preview, .transfer-item.is-waiting')) refreshSections();
 }, 4000);
+
+// restic backups go through stages the counters can't show: opening the
+// repository, and finishing (everything read, the rest still uploading and
+// the snapshot being saved). Returns true when the counters should rest.
+const RESTIC_STAGE_TEXT = {
+    opening: 'Opening the repository…',
+    finishing: 'Finishing: uploading the remaining data and saving the snapshot…',
+};
+
+function showResticStage(item, stats) {
+    const text = stats.notice || RESTIC_STAGE_TEXT[stats.stage] || '';
+    const stageEl = item.querySelector('.restic-stage');
+    if (stageEl) {
+        if (stageEl.textContent !== text) stageEl.textContent = text;
+        stageEl.hidden = !text;
+        stageEl.classList.toggle('text-warning-emphasis', Boolean(stats.notice));
+    }
+    const resting = stats.stage === 'opening' || stats.stage === 'finishing';
+    const bar = item.querySelector('.progress-bar');
+    if (bar && resting) {
+        bar.style.width = '100%';
+        bar.textContent = '';
+        bar.removeAttribute('aria-valuenow');
+    }
+    if (resting) {
+        ['.transfer-speed', '.transfer-eta', '.transfer-remaining', '.transfer-files-left'].forEach(sel => {
+            const el = item.querySelector(sel);
+            if (el) el.textContent = sel === '.transfer-speed' && !stageEl ? '' : '--';
+        });
+    }
+    // The dashboard has no stage line; its one line of detail says it.
+    const detail = item.querySelector('.transfer-detail');
+    if (detail && !stageEl && text && (resting || stats.notice)) detail.textContent = text;
+    return resting;
+}
 
 window.addEventListener('rclone-stats', function(e) {
     const data = e.detail;
@@ -98,8 +136,18 @@ window.addEventListener('rclone-stats', function(e) {
     const activeRunIds = new Set(Object.keys(runs));
     handleRunSetChange(activeRunIds);
 
+    // The count and the card must agree: a run the card doesn't list yet
+    // (it started, or was waiting, since the page was drawn) brings a refresh.
     const emptyEl = document.getElementById('active-empty');
-    if (emptyEl) emptyEl.classList.toggle('d-none', data.active_count > 0);
+    const listed = document.querySelectorAll('.transfer-item').length;
+    if (emptyEl) emptyEl.classList.toggle('d-none', data.active_count > 0 || listed > 0);
+    if (emptyEl && data.active_count > listed && !pendingCardRefresh) {
+        pendingCardRefresh = true;
+        setTimeout(async () => {
+            await refreshSections();
+            pendingCardRefresh = false;
+        }, 1000);
+    }
 
     // Update each transfer item with its own per-run stats
     const transferItems = document.querySelectorAll('.transfer-item');
@@ -111,6 +159,8 @@ window.addEventListener('rclone-stats', function(e) {
         if (!stats) return;
         // Counting deletions has no meaningful percentage; the bar stays indeterminate.
         if (item.classList.contains('is-preview')) return;
+        const restic = stats.engine === 'restic';
+        if (restic && showResticStage(item, stats)) return;
 
         // Initialize tracking for this run if needed
         if (!lastKnownStats[runId]) {
@@ -146,7 +196,15 @@ window.addEventListener('rclone-stats', function(e) {
         // Update detail text (dashboard view)
         const detailDisplay = item.querySelector('.transfer-detail');
         if (detailDisplay) {
-            if (displayBytes > 0 || displayTransfers > 0 || displayChecks > 0) {
+            if (restic && stats.notice) {
+                detailDisplay.textContent = stats.notice;
+            } else if (restic && (displayBytes > 0 || displayTransfers > 0)) {
+                // restic reports what it has read so far, not what it uploaded.
+                detailDisplay.textContent =
+                    formatBytes(displayBytes) + ' scanned, ' +
+                    displayTransfers.toLocaleString() + ' files, ' +
+                    errors + ' errors';
+            } else if (!restic && (displayBytes > 0 || displayTransfers > 0 || displayChecks > 0)) {
                 detailDisplay.textContent =
                     formatBytes(displayBytes) + ' transferred, ' +
                     displayTransfers + ' new files, ' +
@@ -235,7 +293,8 @@ window.addEventListener('rclone-stats', function(e) {
                     } else {
                         statSpan = div.querySelector('.file-stat');
                     }
-                    statSpan.textContent = (t.percentage || 0) + '% ' + formatSpeed(t.speed);
+                    // restic names the files it is reading, without per-file progress.
+                    statSpan.textContent = t.percentage == null ? '' : (t.percentage || 0) + '% ' + formatSpeed(t.speed);
                 });
                 rows.forEach((row, name) => { if (!seen.has(name)) row.remove(); });
             }

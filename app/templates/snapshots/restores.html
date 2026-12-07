@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Restores - rClone GUI{% endblock %}
+
+{% block content %}
+<p class="mb-2"><a href="{{ url_for('history.list_history') }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> Run history</a></p>
+<h1 class="h4 mb-3"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Restores</h1>
+<p class="text-body-secondary">Files restored from snapshots, newest first. To restore something, open a job's snapshots or a repository's All snapshots.</p>
+<div class="card mb-3">
+    <div class="card-body p-0">
+        {% include "snapshots/_restores.html" %}
+    </div>
+</div>
+{% endblock %}

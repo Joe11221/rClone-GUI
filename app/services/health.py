@@ -50,6 +50,11 @@ class JobHealth:
     last_run_status: str = None
     next_run: datetime = None
     success_rate_7d: float = None
+    engine: str = "rclone"
+    # Why a restic job is failing or warned when the cause is its repository
+    # rather than its runs: "repo_check" or "maintenance". The repository's
+    # own notification covers those, so health_changed doesn't repeat them.
+    cause: str = None
 
     def to_dict(self):
         data = asdict(self)
@@ -105,8 +110,14 @@ def _finished(run):
     return run.finished_at or run.started_at
 
 
-def evaluate_job(job, runs, now, tz, grace):
-    """Health of one job from its relevant ``runs`` (any order)."""
+def evaluate_job(job, runs, now, tz, grace, repo=None, maintenance=None):
+    """Health of one job from its relevant ``runs`` (any order).
+
+    ``repo`` is a restic job's repository (anything with ``status`` and
+    ``status_detail``); ``maintenance`` is why its retention or its
+    repository's prune last failed, if it did. rclone jobs use neither.
+    """
+    restic = job.engine == "restic"
     runs = sorted(
         (r for r in runs if r.triggered_by != DRY_RUN), key=_run_key, reverse=True
     )
@@ -133,7 +144,7 @@ def evaluate_job(job, runs, now, tz, grace):
     if enabled_schedule:
         next_run = next_fire(enabled_schedule.cron_expression, now, tz)
 
-    state, detail = None, ""
+    state, detail, cause = None, "", None
     if failures:
         newest = failures[0]
         msg = (newest.error_message or "").strip()
@@ -149,12 +160,34 @@ def evaluate_job(job, runs, now, tz, grace):
             detail += " (retrying now)"
         state = "failing"
 
+    # Restoring from a repository that failed its check may not work.
+    if state is None and restic and repo is not None and repo.status == "check_failed":
+        state, cause = "failing", "repo_check"
+        detail = (repo.status_detail or "The last repository check found errors.").strip()
+        if not detail.endswith((".", "!", "?", "…")):
+            detail += "."
+        detail += " See the repository page."
+
     if state is None:
         overdue = _overdue_detail(
             job, enabled_schedule, last_success, running, now, tz, grace
         )
         if overdue:
             state, detail = "overdue", overdue
+
+    # restic exit 3: a snapshot was made, but some files couldn't be read.
+    if state is None and restic and last_success is not None and last_success.errors:
+        count = last_success.errors
+        state = "warning"
+        detail = (
+            f"Last backup skipped {count:,} unreadable "
+            f"file{'' if count == 1 else 's'}."
+        )
+
+    # Old snapshots weren't removed: nothing is lost, but the repo grows.
+    if state is None and restic and maintenance:
+        state, cause = "warning", "maintenance"
+        detail = maintenance.strip()
 
     if state is None and last_success is not None:
         previous = [r.deletes or 0 for r in completed[1:11]]
@@ -178,8 +211,8 @@ def evaluate_job(job, runs, now, tz, grace):
     return JobHealth(
         job_id=job.id,
         name=job.name,
-        source=job.source,
-        destination=job.destination,
+        source=job.source_label if restic else job.source,
+        destination=job.target_label if restic else job.destination,
         state=state,
         detail=detail,
         running=running,
@@ -189,6 +222,8 @@ def evaluate_job(job, runs, now, tz, grace):
         last_run_status=last_run.status if last_run else None,
         next_run=next_run,
         success_rate_7d=rate,
+        engine="restic" if restic else "rclone",
+        cause=cause,
     )
 
 
@@ -239,11 +274,25 @@ def sort_entries(entries):
     return sorted(entries, key=lambda e: (_STATE_ORDER[e.state], e.name.lower()))
 
 
-def build_report(jobs, runs_by_job, now, tz, grace):
-    """Per-job entries (attention first) plus summary counts."""
+def build_report(jobs, runs_by_job, now, tz, grace, repos=None, maintenance=None):
+    """Per-job entries (attention first) plus summary counts.
+
+    ``repos`` maps repository id to repository, for restic jobs;
+    ``maintenance`` maps job id to a failed forget or prune's detail.
+    """
+    repos = repos or {}
+    maintenance = maintenance or {}
     entries = sort_entries(
         [
-            evaluate_job(job, runs_by_job.get(job.id, []), now, tz, grace)
+            evaluate_job(
+                job,
+                runs_by_job.get(job.id, []),
+                now,
+                tz,
+                grace,
+                repo=repos.get(getattr(job, "repository_id", None)),
+                maintenance=maintenance.get(job.id),
+            )
             for job in jobs
         ]
     )
@@ -423,16 +472,21 @@ def current_report(tz_name, grace_minutes, now=None):
     """(report, jobs) for the current database contents."""
     from zoneinfo import ZoneInfo
 
-    from app.models import Job
+    from app.models import Job, Repository
 
     now = now or datetime.utcnow()
     jobs = Job.query.order_by(Job.name).all()
+    from app.services.maintenance import jobs_with_failed_maintenance
+
+    repos = {repo.id: repo for repo in Repository.query.all()}
     report = build_report(
         jobs,
         load_runs(jobs, now),
         now,
         ZoneInfo(tz_name),
         timedelta(minutes=grace_minutes),
+        repos=repos,
+        maintenance=jobs_with_failed_maintenance(jobs),
     )
     return report, jobs
 
@@ -455,14 +509,21 @@ def evaluate_and_record(app, events=None, now=None):
         for entry in report["jobs"]:
             job = by_id[entry.job_id]
             if job.health_state != entry.state:
-                old = job.health_state
+                old, old_cause = job.health_state, job.health_cause
                 job.health_state = entry.state
                 job.health_changed_at = now
                 if old is not None:
-                    changes.append((entry, old))
+                    changes.append((entry, old, old_cause))
+            job.health_cause = entry.cause
         db.session.commit()
         if events is not None:
-            for entry, old in changes:
+            for entry, old, old_cause in changes:
+                # Only restic jobs have causes; rclone events stay as they were.
+                causes = {
+                    key: value
+                    for key, value in (("cause", entry.cause), ("old_cause", old_cause))
+                    if value is not None
+                }
                 events.emit(
                     "health_changed",
                     job_id=entry.job_id,
@@ -470,5 +531,6 @@ def evaluate_and_record(app, events=None, now=None):
                     old_state=old,
                     new_state=entry.state,
                     detail=entry.detail,
+                    **causes,
                 )
         return report

@@ -52,6 +52,15 @@
                     {% else %}
                     <p class="stat-value status-fail"><i class="bi bi-x-lg" aria-hidden="true"></i> Disconnected</p>
                     {% endif %}
+                    {% if restic.ok %}
+                    <div class="stat-label mt-1" id="restic-version">restic <span class="text-nowrap">{{ restic.version }}</span></div>
+                    {% else %}
+                    <div class="small mt-1" id="restic-version">
+                        <a href="{{ url_for('settings.index') }}#repositories" class="status-warn">
+                            <i class="bi bi-exclamation-triangle" aria-hidden="true"></i>
+                            {% if restic.problem == 'too_old' %}restic {{ restic.version }} is too old{% else %}restic not found{% endif %}</a>
+                    </div>
+                    {% endif %}
                 </div>
             </div>
         </div>
@@ -117,13 +126,14 @@
                 {% for run in active_runs %}
                 {% set run_name = run.job.name if run.job else 'Unknown job' %}
                 {% set counting = run.phase == 'preview' %}
-                <div class="transfer-item{{ ' mt-3' if not loop.first }}{{ ' is-preview' if counting }}" data-run-id="{{ run.id }}" data-job-name="{{ run_name }}">
+                {% set waiting = run.phase == 'waiting' %}
+                <div class="transfer-item{{ ' mt-3' if not loop.first }}{{ ' is-preview' if counting }}{{ ' is-waiting' if waiting }}" data-run-id="{{ run.id }}" data-job-name="{{ run_name }}">
                     <div class="d-flex justify-content-between align-items-center gap-2 mb-1">
                         <strong class="text-truncate">{{ run_name }}</strong>
                         <span class="d-flex align-items-center gap-2 flex-shrink-0">
                             <span class="transfer-speed text-body-secondary text-nowrap">{{ '' if counting else '--' }}</span>
                             <form action="{{ url_for('ops.stop_job', run_id=run.id) }}" method="post"
-                                  data-confirm="Stop this run? Files already transferred stay where they are, and the run is recorded as stopped."
+                                  data-confirm="{{ 'Stop this backup? It won’t save a snapshot. restic saves its progress every few minutes, and data uploaded before the last save is reused by the next backup.' if run.is_restic else 'Stop this run? Files already transferred stay where they are, and the run is recorded as stopped.' }}"
                                   data-confirm-label="Stop run">
                                 <button type="submit" class="btn btn-sm btn-outline-danger" aria-label="Stop {{ run_name }}">
                                     <i class="bi bi-stop-fill" aria-hidden="true"></i> Stop
@@ -142,7 +152,7 @@
                              style="width: 0%">0%</div>
                         {% endif %}
                     </div>
-                    <small class="text-body-secondary transfer-detail">{{ 'Counting deletions' if counting else 'Starting...' }}</small>
+                    <small class="text-body-secondary transfer-detail">{{ 'Counting deletions' if counting else ('Waiting for maintenance' if waiting else 'Starting...') }}</small>
                 </div>
                 {% endfor %}
             </div>
@@ -207,7 +217,11 @@
             <div class="job-row-main">
                 <a href="{{ url_for('jobs.edit_job', job_id=h.job_id) }}" class="fw-semibold text-decoration-none">{{ h.name }}</a>
                 {% if r.reason %}<div class="job-row-reason">{{ r.reason }}{% if h.consecutive_failures > 1 %} <span class="text-body-secondary">&middot; {{ h.consecutive_failures }} failures in a row</span>{% endif %}</div>{% endif %}
+                {% if h.engine == 'restic' %}
+                <div class="job-row-path font-monospace text-body-secondary" title="{{ h.source }} &rarr; repository {{ h.destination }}">{{ h.source }} &rarr; <i class="bi bi-safe" aria-label="repository"></i> {{ h.destination }}</div>
+                {% else %}
                 <div class="job-row-path font-monospace text-body-secondary" title="{{ h.source }} &rarr; {{ h.destination }}">{{ h.source }} &rarr; {{ h.destination }}</div>
+                {% endif %}
             </div>
             <dl class="job-row-times mb-0">
                 <div>
@@ -294,7 +308,7 @@
                                 <span class="text-body-secondary">In progress</span>
                             {% else %}--{% endif %}
                         </td>
-                        <td class="d-none d-lg-table-cell text-body-secondary">{{ 'Dry run' if run.triggered_by == 'dry_run' else (run.triggered_by or '')|replace('_', ' ') }}</td>
+                        <td class="d-none d-lg-table-cell text-body-secondary">{{ run.trigger_label }}</td>
                     </tr>
                     {% endfor %}
                     {% if not recent_runs %}

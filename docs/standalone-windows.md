@@ -14,7 +14,8 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
   └─ rClone GUI.exe --serve (headless, gevent)
        ├─ gevent.pywsgi serving the Flask app on 127.0.0.1
        ├─ APScheduler and the run monitor
-       └─ bundled rclone rcd, authenticated, on a random loopback port
+       ├─ bundled rclone rcd, authenticated, on a random loopback port
+       └─ bundled restic, one child process per command, each in its own Job Object
 ```
 
 - **Two processes.** The window and tray each run a blocking Win32 message loop,
@@ -34,6 +35,20 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
 - **`rcd` is tied to the server** with a Job Object, so it can't outlive a
   crashed server. If `rcd` itself dies, the server restarts it and reuses
   `restore_active_runs()` to resume or fail what was running.
+- **restic runs per command, each in its own Job Object.** The server has no
+  console, so a console signal (`CTRL_BREAK_EVENT`) can't reach restic. Each
+  restic process starts with `CREATE_NO_WINDOW` and goes into a Job Object of
+  its own, created with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+  (`app/services/restic_process.py`). **Stop** terminates that job, which ends
+  restic and any rclone it started for an rclone-remote repository, then runs a
+  plain `restic unlock`: a lock from this PC whose process is dead counts as
+  stale, so it goes at once. If the server dies, its handles close and the
+  children die with it. On the next start, a backup that was running is marked
+  interrupted (and resumed if the job auto-resumes), and stale locks are
+  removed.
+- **The rclone watchdog leaves restic alone.** When `rcd` dies and is
+  restarted, only rclone runs are resumed or failed. restic backups are
+  separate processes and keep running.
 - **One instance per user session.** Named mutexes enforce the single-worker
   rule. A second launch signals a named event, which brings up the existing
   window, and exits.
@@ -62,6 +77,12 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
   control token), `webview\` (the window's browser profile) and `logs\`
 - Remotes: rclone's normal config, `%APPDATA%\rclone\rclone.conf`, so existing
   remotes work unchanged
+- restic: `restic-cache\` (restic's cache of repository metadata; deleting it
+  only means downloading that again) and `restic.key` (the key that encrypts
+  saved repository passwords), both in `%LOCALAPPDATA%\rClone GUI`. The key is
+  kept in its own file, so a copy of the database alone doesn't reveal the
+  passwords. Without `restic.key` the saved passwords can't be read, so back it
+  up with the database.
 
 ## Changes shared with Docker
 
@@ -84,6 +105,10 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
   server restart never starts an unexpected sync.
 - **No sleep during transfers.** `SetThreadExecutionState` holds the machine
   awake while a run is active. The display may still turn off.
+- **restic host name.** Snapshots record the PC's name, which restic also uses
+  to find each backup's previous snapshot. Docker fixes it to `rclone-gui`
+  instead (`RESTIC_HOST`), because a container's hostname changes when it is
+  recreated.
 
 ## Limitations
 
@@ -99,6 +124,11 @@ rClone GUI.exe (app window: pywebview + WebView2; tray icon: pystray; no gevent)
   turn login on for a PC shared with people you don't trust.
 - rclone configs encrypted with a password aren't supported yet. `rcd` runs
   without a console, so it can't ask for the password.
+- restic backups can't use Windows shadow copies (VSS): that needs admin
+  rights, and the app runs per user. Files another program holds locked are
+  skipped; the backup still completes and the job shows a `warning` with the
+  count. The job form refuses `--use-fs-snapshot` as an extra flag for that
+  reason.
 - The installer is unsigned, so SmartScreen warns on first run until a
   code-signing certificate is added.
 
@@ -110,15 +140,23 @@ py -3.12 -m venv .venv
 .\packaging\build.ps1
 ```
 
-This downloads rclone and checks its SHA-256 against the value pinned in
-`packaging/fetch_rclone.py`, then writes `dist\rClone GUI\`. If Inno Setup 6
+This downloads rclone and restic and checks each SHA-256 against the value
+pinned in `packaging/fetch_rclone.py` and `packaging/fetch_restic.py`, then
+writes `dist\rClone GUI\`. `fetch_restic.py` pins restic 0.20.0 and the hash of
+its `windows_amd64` zip (from the release's `SHA256SUMS`). It also fetches
+restic's license, checked against its own pinned hash, which ships next to
+`restic.exe` in `bin\`. To upgrade restic, change the version and hashes there
+and in the Dockerfile. If Inno Setup 6
 is installed it also writes `dist\rClone-GUI-Setup.exe`. Pushing a `v*` tag runs
 the same steps in `.github/workflows/release.yml`, which attaches the installer
 to a draft GitHub release.
 
 For development, `python -m desktop` runs the tray from source and
 `python -m desktop --serve` runs only the server. Both need `rclone.exe` in
-`packaging\bin\` or on `PATH`.
+`packaging\bin\` or on `PATH`. restic is found the same way
+(`packaging\bin\restic.exe`, or `restic` on `PATH`). Without it the app still
+runs, but restic backups can't start and the Dashboard says restic wasn't
+found.
 
 ## Linux later
 

@@ -39,8 +39,10 @@
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link {% if request.blueprint == 'jobs' %}active{% endif %}"
-                           {% if request.blueprint == 'jobs' %}aria-current="page"{% endif %}
+                        {% set restore_pages = ('snapshots.list_restores', 'snapshots.restore_detail') %}
+                        {% set on_jobs = request.blueprint == 'jobs' or request.endpoint == 'snapshots.job_snapshots' or (request.blueprint == 'snapshots' and request.values.get('job')) %}
+                        <a class="nav-link {% if on_jobs %}active{% endif %}"
+                           {% if on_jobs %}aria-current="page"{% endif %}
                            href="{{ url_for('jobs.list_jobs') }}">
                             <i class="bi bi-list-task"></i> Jobs
                         </a>
@@ -62,15 +64,17 @@
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link {% if request.blueprint == 'history' %}active{% endif %}"
-                           {% if request.blueprint == 'history' %}aria-current="page"{% endif %}
+                        {% set on_history = request.blueprint == 'history' or request.endpoint in restore_pages %}
+                        <a class="nav-link {% if on_history %}active{% endif %}"
+                           {% if on_history %}aria-current="page"{% endif %}
                            href="{{ url_for('history.list_history') }}">
                             <i class="bi bi-journal-text"></i> History
                         </a>
                     </li>
                     <li class="nav-item">
-                        <a class="nav-link {% if request.blueprint == 'settings' %}active{% endif %}"
-                           {% if request.blueprint == 'settings' %}aria-current="page"{% endif %}
+                        {% set on_settings = request.blueprint in ('settings', 'repositories') or (request.blueprint == 'snapshots' and not on_jobs and request.endpoint not in restore_pages) %}
+                        <a class="nav-link {% if on_settings %}active{% endif %}"
+                           {% if on_settings %}aria-current="page"{% endif %}
                            href="{{ url_for('settings.index') }}">
                             <i class="bi bi-gear"></i> Settings
                         </a>

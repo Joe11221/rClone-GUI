@@ -1,12 +1,12 @@
-// Running page: a run in its preview phase is counting deletions, not
-// transferring. When that phase ends and the real sync takes over, the card
-// needs its progress bar and counters, so reload to get them.
+// Running page: a run in a phase (counting deletions before a sync, waiting
+// for repository maintenance before a backup) isn't transferring yet. When
+// the phase ends the card needs its progress bar and counters, so reload.
 window.addEventListener('rclone-stats', function (e) {
     const runs = (e.detail && e.detail.runs) || {};
-    const waiting = document.querySelectorAll('.transfer-item[data-phase="preview"]');
+    const waiting = document.querySelectorAll('.transfer-item[data-phase]');
     for (const item of waiting) {
         const run = runs[item.dataset.runId];
-        if (run && run.phase !== 'preview') {
+        if (run && run.phase !== item.dataset.phase) {
             location.reload();
             return;
         }

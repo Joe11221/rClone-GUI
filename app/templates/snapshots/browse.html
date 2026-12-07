@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% block title %}Snapshot {{ snapshot.short_id }} - rClone GUI{% endblock %}
+
+{% block content %}
+{% set jq = job.id if job else None %}
+<div class="row justify-content-center">
+    <div class="col-xl-10 min-w-0">
+        <p class="mb-2">
+            {% if job %}
+            <a href="{{ url_for('snapshots.job_snapshots', job_id=job.id) }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> Snapshots of {{ job.name }}</a>
+            {% else %}
+            <a href="{{ url_for('snapshots.repo_snapshots', repo_id=repo.id) }}" class="small"><i class="bi bi-arrow-left" aria-hidden="true"></i> All snapshots in {{ repo.name }}</a>
+            {% endif %}
+        </p>
+        <h1 class="h4 mb-1"><i class="bi bi-camera" aria-hidden="true"></i> Snapshot <span class="font-monospace">{{ snapshot.short_id }}</span>, {{ snapshot.time|local_time_sec }}</h1>
+        <p class="text-body-secondary small mb-3 text-break">
+            {{ origin }} · host {{ snapshot.host or 'unknown' }} · repository {{ repo.name }}
+            {% if snapshot.tags %}· tags <span class="font-monospace">{{ snapshot.tags|join(', ') }}</span>{% endif %}
+        </p>
+
+        {% include "repositories/_restic_missing.html" %}
+
+        {% if notice and not (error and error|string == notice[1]) %}
+        <div class="alert alert-{{ notice[0] }}" role="alert" id="browse-notice">{{ notice[1] }}</div>
+        {% endif %}
+
+        <nav aria-label="Folder in the snapshot" class="mb-2">
+            <ol class="breadcrumb snapshot-crumbs mb-0">
+                {% for label, crumb in crumbs %}
+                {% if loop.last %}
+                <li class="breadcrumb-item active font-monospace" aria-current="page">{{ label }}</li>
+                {% else %}
+                <li class="breadcrumb-item font-monospace"><a href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=snapshot.id, path=crumb, job=jq) }}">{{ label }}</a></li>
+                {% endif %}
+                {% endfor %}
+            </ol>
+        </nav>
+
+        {% if error %}
+        {% include "snapshots/_snapshot_error.html" %}
+        {% if parent_path is not none %}<p><a href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=snapshot.id, path=parent_path, job=jq) }}">Go up a folder</a></p>{% endif %}
+        {% endif %}
+
+        {% if listing %}
+        <form method="post" id="restore-form"
+              action="{{ url_for('snapshots.restore', repo_id=repo.id, snapshot_id=snapshot.id) }}"
+              data-preview-url="{{ url_for('snapshots.restore_preview', repo_id=repo.id, snapshot_id=snapshot.id) }}"
+              data-backed-up="{{ backed_up|tojson|forceescape }}"
+              data-windows="{{ '1' if is_windows else '' }}">
+            <input type="hidden" name="parent" value="{{ path }}">
+            {% if job %}<input type="hidden" name="job" value="{{ job.id }}">{% endif %}
+
+            <div class="card mb-3">
+                <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <h2 class="h6 mb-0 font-monospace text-break" id="listing-title" tabindex="-1">{{ display }}</h2>
+                    <span class="small text-body-secondary">{{ '{:,}'.format(listing.total) }} item{{ '' if listing.total == 1 else 's' }}</span>
+                </div>
+                {% if listing.truncated %}
+                <div class="alert alert-info rounded-0 border-start-0 border-end-0 mb-0 py-2 small">
+                    This folder holds {{ '{:,}'.format(listing.total) }} items; the first {{ '{:,}'.format(listing.entries|length) }} are listed.
+                    To restore all of it, go up a folder and restore this folder as a whole.
+                </div>
+                {% endif %}
+                <div class="card-body p-0">
+                    {% if entries %}
+                    <div class="table-responsive snapshot-table-wrap">
+                    <table class="table table-hover align-middle mb-0 snapshot-files">
+                        <thead>
+                            <tr>
+                                <th scope="col" class="snapshot-check">
+                                    <input type="checkbox" class="form-check-input" id="select-all" aria-describedby="selected-count">
+                                    <label for="select-all" class="visually-hidden">Select everything listed here</label>
+                                </th>
+                                <th scope="col">Name</th>
+                                <th scope="col" class="text-end">Size</th>
+                                <th scope="col">Modified</th>
+                                <th scope="col"><span class="visually-hidden">Download</span></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for entry in entries %}
+                            {% set is_dir = entry.type == 'dir' %}
+                            <tr>
+                                <td class="snapshot-check">
+                                    <input type="checkbox" class="form-check-input item-check" name="item"
+                                           value="{{ entry.name }}" id="item-{{ loop.index }}">
+                                    <label for="item-{{ loop.index }}" class="visually-hidden">Select {{ entry.name }}</label>
+                                </td>
+                                <td class="font-monospace text-break">
+                                    {% if is_dir %}
+                                    <a href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=snapshot.id, path=entry.path, job=jq) }}">
+                                        <i class="bi bi-folder-fill me-1" aria-hidden="true"></i>{{ entry.name }}{% if snapshot.windows and path == '/' %}:{% endif %}
+                                    </a>
+                                    {% else %}
+                                    <i class="bi bi-file-earmark me-1 text-body-secondary" aria-hidden="true"></i>{{ entry.name }}
+                                    {% endif %}
+                                </td>
+                                <td class="text-end text-nowrap">{{ entry.size|fmt_bytes if not is_dir and entry.size is not none else '' }}</td>
+                                <td class="text-nowrap">{{ entry.mtime|local_time_sec if entry.mtime else '--' }}</td>
+                                <td class="text-end">
+                                    <a class="btn btn-sm btn-outline-secondary text-nowrap"
+                                       href="{{ url_for('snapshots.download', repo_id=repo.id, snapshot_id=snapshot.id, path=entry.path, job=jq) }}"
+                                       aria-label="Download {{ entry.name }}{{ ' as a zip' if is_dir }}"
+                                       title="{{ 'Download as a zip' if is_dir else 'Download' }}">
+                                        <i class="bi bi-download" aria-hidden="true"></i>{% if is_dir %} zip{% endif %}
+                                    </a>
+                                </td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                    </div>
+                    {% else %}
+                    <p class="text-muted p-3 mb-0">This folder is empty.</p>
+                    {% endif %}
+                </div>
+                {% if pages > 1 %}
+                <div class="card-footer">
+                    <nav aria-label="Pages of this folder" class="d-flex flex-wrap align-items-center gap-2 small">
+                        {% if page > 0 %}
+                        <a href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=snapshot.id, path=path, page=page - 1, job=jq) }}">Previous {{ page_size }}</a>
+                        {% endif %}
+                        <span>Page {{ page + 1 }} of {{ pages }}</span>
+                        {% if page + 1 < pages %}
+                        <a href="{{ url_for('snapshots.browse', repo_id=repo.id, snapshot_id=snapshot.id, path=path, page=page + 1, job=jq) }}">Next {{ page_size }}</a>
+                        {% endif %}
+                    </nav>
+                </div>
+                {% endif %}
+            </div>
+
+            {% if entries %}
+            <section class="card mb-3" aria-labelledby="restore-title">
+                <div class="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <h2 class="h6 mb-0" id="restore-title"><i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> Restore</h2>
+                    <span class="small text-body-secondary" id="selected-count" role="status">Nothing selected</span>
+                </div>
+                <div class="card-body">
+                    <fieldset class="mb-3">
+                        <legend class="form-label fs-6">Restore the selected items to</legend>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" id="mode-new" value="new" checked>
+                            <label class="form-check-label" for="mode-new">A new folder</label>
+                        </div>
+                        <div class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" id="mode-original" value="original"
+                                   {% if original_reason %}disabled aria-describedby="original-reason"{% endif %}>
+                            <label class="form-check-label text-break" for="mode-original">Their original location{% if original_here %}: <span class="font-monospace">{{ original_here }}</span>{% endif %}</label>
+                            {% if original_reason %}<div class="form-text" id="original-reason">{{ original_reason }}</div>{% endif %}
+                        </div>
+                    </fieldset>
+
+                    <div id="new-folder-fields">
+                        <label for="restore-target" class="form-label">Folder</label>
+                        <div class="input-group">
+                            <input type="text" class="form-control font-monospace" id="restore-target" name="target"
+                                   value="{{ default_target }}" spellcheck="false" aria-describedby="restore-target-help restore-target-warning">
+                            <button type="button" class="btn btn-outline-secondary" id="restore-target-browse"
+                                    aria-label="Choose where to put this folder">
+                                <i class="bi bi-folder2-open" aria-hidden="true"></i> Browse
+                            </button>
+                        </div>
+                        <input type="hidden" id="restore-target-parent" value="">
+                        <div class="form-text" id="restore-target-help">
+                            The selected items are restored into this folder with their names, without the folders above them.
+                            It's created if it doesn't exist. Browse chooses the folder to put it in.
+                            If it already has files, you see what would be replaced before anything is written.
+                        </div>
+                        <div class="form-text text-warning-emphasis" id="restore-target-warning" role="status"></div>
+                    </div>
+
+                    <div id="original-fields" hidden>
+                        <label for="restore-overwrite" class="form-label">Replace existing files</label>
+                        <select class="form-select" id="restore-overwrite" name="overwrite" aria-describedby="overwrite-help overwrite-note">
+                            {% for value, label in overwrite_labels.items() %}
+                            <option value="{{ value }}" data-help="{{ overwrite_help[value] }}"{% if value == original_overwrite %} selected{% endif %}>{{ label }}</option>
+                            {% endfor %}
+                        </select>
+                        <div class="form-text" id="overwrite-help">{{ overwrite_help[original_overwrite] }}</div>
+                        <div class="form-text" id="overwrite-note">
+                            Files that exist only on disk are left alone; nothing is deleted. A preview shows what would change before anything is written.
+                        </div>
+                    </div>
+
+                    <input type="hidden" name="preview_id" id="preview-id" value="">
+                    <input type="hidden" name="confirm" id="restore-confirm" value="">
+                    <div class="d-flex flex-wrap gap-2 mt-3">
+                        <button type="button" class="btn btn-primary" id="restore-start" disabled>
+                            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> <span>Restore</span>
+                        </button>
+                        <button type="submit" class="btn btn-danger" id="restore-replace" hidden>
+                            <i class="bi bi-arrow-counterclockwise" aria-hidden="true"></i> <span>Restore and replace files</span>
+                        </button>
+                    </div>
+                    <div class="mt-3" id="preview-result" role="status" aria-live="polite"></div>
+                </div>
+            </section>
+            {% endif %}
+        </form>
+        {% endif %}
+    </div>
+</div>
+
+{% include "partials/browse_modal.html" %}
+{% endblock %}
+
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/browse.js') }}"></script>
+<script src="{{ url_for('static', filename='js/snapshots.js') }}"></script>
+{% endblock %}
