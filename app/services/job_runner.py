@@ -512,6 +512,7 @@ class JobRunner:
                 db.session.commit()
                 del self._active_runs[run_id]
 
+                # Auto-retry on failure (never after a safety stop)
                 self._notify_result(run, retryable=not success)
 
         # Limits depend on the time of day and on which runs are active, so
