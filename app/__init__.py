@@ -357,13 +357,13 @@ def create_app(config_class=Config):
         # Dry runs move nothing, so no figure below counts them. SQL's != skips
         # NULL, hence the explicit IS NULL.
         real = or_(RunHistory.triggered_by.is_(None), RunHistory.triggered_by != "dry_run")
-        # Running runs are added live from the event stream.
+        # Run totals have no per-byte timestamps. Attribute them at finish.
         transferred_24h = (
             db.session.query(func.coalesce(func.sum(RunHistory.bytes_transferred), 0))
             .filter(
                 real,
                 RunHistory.status != "running",
-                RunHistory.started_at >= now - timedelta(hours=24),
+                RunHistory.finished_at >= now - timedelta(hours=24),
             )
             .scalar()
         )

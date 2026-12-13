@@ -84,8 +84,20 @@ def test_old_and_running_runs_stay_out_of_transferred(app, client, connected):
         add_run(job, size=900000, hours_ago=30)
         add_run(job, status="running", size=700000, hours_ago=0)
     html = client.get("/").get_data(as_text=True)
-    # Running bytes arrive live over the event stream instead.
-    assert 'data-base="1000"' in html
+    assert kpi(html, "global-bytes") == "1000.0 B"
+
+
+def test_long_run_counts_when_it_finishes(app, client, connected):
+    with app.app_context():
+        job = add_job("Photos")
+        run = add_run(job, status="running", size=2048, hours_ago=30)
+        assert kpi(client.get("/").get_data(as_text=True), "global-bytes") == "0.0 B"
+        run.status = "completed"
+        run.finished_at = datetime.utcnow()
+        db.session.commit()
+    html = client.get("/").get_data(as_text=True)
+    assert "Bytes from runs ended in the last 24h" in html
+    assert kpi(html, "global-bytes") == "2.0 KB"
 
 
 def test_empty_state_names_the_next_run(app, client, connected):

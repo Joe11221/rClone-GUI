@@ -135,11 +135,6 @@ window.addEventListener('rclone-stats', function(e) {
     const speedEl = document.getElementById('global-speed');
     if (speedEl) speedEl.textContent = data.active_count > 0 ? formatSpeed(data.total_speed || 0) : '--';
 
-    // The card shows the last 24 hours: finished runs (rendered by the server)
-    // plus what the running ones have moved so far.
-    const bytesEl = document.getElementById('global-bytes');
-    if (bytesEl) bytesEl.textContent = formatBytes((Number(bytesEl.dataset.base) || 0) + (data.total_bytes || 0));
-
     const activeEl = document.getElementById('active-count');
     if (activeEl) activeEl.textContent = data.active_count || 0;
 
