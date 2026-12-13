@@ -1,7 +1,10 @@
 import json
 from datetime import datetime
 
+import gevent
 import pytest
+from requests.exceptions import ConnectionError, ConnectTimeout, ReadTimeout
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from app.extensions import db
 from app.models import Job, RunHistory
@@ -251,3 +254,89 @@ def test_job_form_parses_max_delete(app, client, fake_rclone):
     with app.app_context():
         values = {j.name: j.max_delete for j in Job.query}
     assert values == {"J": -1, "K": 1000, "L": 1000}
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_scheduled_refusals_retry_up_to_limit(app, fake_rclone, events, monkeypatch, recover):
+    pending = []
+    monkeypatch.setattr(gevent, "spawn_later", lambda delay, fn: pending.append((delay, fn)))
+    original = fake_rclone.start_copy
+
+    def refuse(**kwargs):
+        raise ConnectionError(MaxRetryError(None, "/", NewConnectionError(None, "refused")))
+
+    fake_rclone.start_copy = refuse
+    app.config["BANDWIDTH"]._limiting = True
+    fake_rclone.get_bwlimit = refuse
+    with app.app_context():
+        job_id = make_job("copy", auto_resume=True, max_retries=2, retry_delay_seconds=30).id
+    app.config["SCHEDULER_SERVICE"]._run_scheduled_job(job_id)
+    for attempt in range(2):
+        if recover and attempt == 1:
+            fake_rclone.start_copy = original
+        delay, retry = pending.pop()
+        assert delay == 30
+        retry()
+    assert not pending
+    with app.app_context():
+        rows = RunHistory.query.order_by(RunHistory.id).all()
+        assert [r.status for r in rows] == ["failed", "failed", "running" if recover else "failed"]
+        assert all(r.finished_at and "refused" in r.error_message for r in rows[:2])
+        assert [r.retry_count for r in rows] == [0, 1, 2]
+        assert len(runner_of(app)._active_runs) == int(recover)
+    assert [d["will_retry"] for n, d in events if n == "run_finished"] == (
+        [True, True] if recover else [True, True, False]
+    )
+
+
+def test_scheduled_lost_response_records_failure_without_retry(app, fake_rclone, events):
+    def timeout(**kwargs):
+        raise ReadTimeout("response lost")
+
+    fake_rclone.start_copy = timeout
+    with app.app_context():
+        job_id = make_job("copy", auto_resume=True).id
+    app.config["SCHEDULER_SERVICE"]._run_scheduled_job(job_id)
+    with app.app_context():
+        run = RunHistory.query.one()
+        assert run.status == "failed" and "response lost" in run.error_message
+        assert not runner_of(app)._pending_retries
+    assert events[-1][1]["will_retry"] is False
+
+
+def test_manual_resume_supersedes_delayed_retry(app, fake_rclone, monkeypatch):
+    pending = []
+    monkeypatch.setattr(gevent, "spawn_later", lambda delay, fn: pending.append(fn))
+
+    def refuse(**kwargs):
+        raise ConnectTimeout()
+
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job("copy", auto_resume=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(fake_rclone, "start_copy", refuse)
+            run = runner.start_job(job, triggered_by="schedule")
+        runner._resume_run(run, reason="manual_resume")
+        fake_rclone.status = {"finished": True, "success": True}
+        runner.check_and_update_runs()
+        pending.pop()()
+        assert len(starts(fake_rclone)) == 1
+
+
+def test_scheduled_refusal_after_preview_retries(app, fake_rclone, monkeypatch):
+    def refuse(**kwargs):
+        raise ConnectTimeout()
+
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job(preview_deletes=True, auto_resume=True)
+        run = runner.start_job(job, triggered_by="schedule")
+        fake_rclone.status = {"finished": True, "success": True}
+        fake_rclone.start_sync = refuse
+        retries = []
+        monkeypatch.setattr(runner, "_schedule_retry", lambda r, delay: retries.append(r.id))
+        runner.check_and_update_runs()
+        assert run.status == "failed" and run.phase is None
+        assert run.rclone_jobid is None
+        assert retries == [run.id]
