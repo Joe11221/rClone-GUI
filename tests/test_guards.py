@@ -3,7 +3,7 @@ from datetime import datetime
 
 import gevent
 import pytest
-from requests.exceptions import ConnectionError, ReadTimeout
+from requests.exceptions import ConnectionError, ConnectTimeout, ReadTimeout
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 from app.extensions import db
@@ -266,6 +266,8 @@ def test_scheduled_refusals_retry_up_to_limit(app, fake_rclone, events, monkeypa
         raise ConnectionError(MaxRetryError(None, "/", NewConnectionError(None, "refused")))
 
     fake_rclone.start_copy = refuse
+    app.config["BANDWIDTH"]._limiting = True
+    fake_rclone.get_bwlimit = refuse
     with app.app_context():
         job_id = make_job("copy", auto_resume=True, max_retries=2, retry_delay_seconds=30).id
     app.config["SCHEDULER_SERVICE"]._run_scheduled_job(job_id)
@@ -300,3 +302,41 @@ def test_scheduled_lost_response_records_failure_without_retry(app, fake_rclone,
         assert run.status == "failed" and "response lost" in run.error_message
         assert not runner_of(app)._pending_retries
     assert events[-1][1]["will_retry"] is False
+
+
+def test_manual_resume_supersedes_delayed_retry(app, fake_rclone, monkeypatch):
+    pending = []
+    monkeypatch.setattr(gevent, "spawn_later", lambda delay, fn: pending.append(fn))
+
+    def refuse(**kwargs):
+        raise ConnectTimeout()
+
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job("copy", auto_resume=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(fake_rclone, "start_copy", refuse)
+            run = runner.start_job(job, triggered_by="schedule")
+        runner._resume_run(run, reason="manual_resume")
+        fake_rclone.status = {"finished": True, "success": True}
+        runner.check_and_update_runs()
+        pending.pop()()
+        assert len(starts(fake_rclone)) == 1
+
+
+def test_scheduled_refusal_after_preview_retries(app, fake_rclone, monkeypatch):
+    def refuse(**kwargs):
+        raise ConnectTimeout()
+
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job(preview_deletes=True, auto_resume=True)
+        run = runner.start_job(job, triggered_by="schedule")
+        fake_rclone.status = {"finished": True, "success": True}
+        fake_rclone.start_sync = refuse
+        retries = []
+        monkeypatch.setattr(runner, "_schedule_retry", lambda r, delay: retries.append(r.id))
+        runner.check_and_update_runs()
+        assert run.status == "failed" and run.phase is None
+        assert run.rclone_jobid is None
+        assert retries == [run.id]

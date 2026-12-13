@@ -2,8 +2,8 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from requests.exceptions import ConnectTimeout, RequestException
 from sqlalchemy import or_
+from requests.exceptions import ConnectTimeout, RequestException
 from urllib3.exceptions import NewConnectionError
 
 from app.extensions import db
@@ -138,19 +138,23 @@ class JobRunner:
         except (RequestException, KeyError, TypeError) as exc:
             if run.triggered_by not in ("schedule", "auto_retry"):
                 raise
-            # A lost response can mean rclone already started the transfer.
-            # Only retry when the connection was never established.
-            reason = getattr(exc.args[0], "reason", None) if exc.args else None
-            refused = isinstance(exc, ConnectTimeout) or isinstance(reason, NewConnectionError)
-            run.phase = None
-            run.status = "failed"
-            run.finished_at = datetime.utcnow()
-            run.error_message = f"Failed to start rclone job: {exc}"
-            db.session.commit()
-            self._update_bandwidth()
-            self._notify_result(run, retryable=refused)
+            self._failed_start(run, exc)
             return False
         return True
+
+    def _failed_start(self, run, exc):
+        # A lost response can mean rclone already started the transfer.
+        # Only retry when the connection was never established.
+        reason = getattr(exc.args[0], "reason", None) if exc.args else None
+        refused = isinstance(exc, ConnectTimeout) or isinstance(reason, NewConnectionError)
+        run.phase = None
+        run.rclone_jobid = None
+        run.status = "failed"
+        run.finished_at = datetime.utcnow()
+        run.error_message = f"Failed to start rclone job: {exc}"
+        db.session.commit()
+        self._update_bandwidth()
+        self._notify_result(run, retryable=refused)
 
     def _launch(self, run, job, snapshot):
         """Start the run's real rclone job from its recorded settings."""
@@ -231,6 +235,11 @@ class JobRunner:
         try:
             self._launch(run, job, snapshot)
         except Exception as exc:
+            if run.triggered_by in ("schedule", "auto_retry") and isinstance(
+                exc, (RequestException, KeyError, TypeError)
+            ):
+                self._failed_start(run, exc)
+                return
             db.session.rollback()
             run.status = "failed"
             run.finished_at = datetime.utcnow()
@@ -786,7 +795,7 @@ class JobRunner:
             with app.app_context():
                 self._pending_retries.discard(run_id)
                 run = db.session.get(RunHistory, run_id)
-                if not run or run.status != "failed" or run.guard:
+                if not run or run.status != "failed" or not run.can_resume:
                     return  # status changed (e.g., user manually restarted)
                 self._resume_run(run, reason="auto_retry")
 

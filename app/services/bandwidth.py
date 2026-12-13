@@ -21,6 +21,7 @@ from collections import namedtuple
 from datetime import datetime
 
 from sqlalchemy import or_
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.extensions import db
 from app.models import BandwidthRule, Job, RunHistory
@@ -491,7 +492,9 @@ class BandwidthController:
                 self._reconcile(starting)
                 self._failing = False
             except Exception as exc:
-                db.session.rollback()
+                # A failed RC call must not roll back the caller's pending run.
+                if isinstance(exc, SQLAlchemyError):
+                    db.session.rollback()
                 if not self._failing:
                     logger.warning("Could not apply the bandwidth limit: %s", exc)
                 self._failing = True
