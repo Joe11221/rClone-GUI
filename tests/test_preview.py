@@ -362,9 +362,10 @@ def test_missing_copy_fails_and_releases_schedule(app, fake_rclone, events, monk
         run = runner.start_job(job, triggered_by="schedule")
         retries = []
         monkeypatch.setattr(runner, "_schedule_retry", lambda r, delay: retries.append(r.id))
-        fake_rclone.stats = {"bytes": 512}
+        fake_rclone.stats = {"bytes": 512, "transfers": 2}
         runner.collect_active_errors()
-        fake_rclone.stats = {}
+        fake_rclone.stats = {"bytes": 0, "transfers": 0}
+        runner.collect_active_errors()
 
         def missing(jobid):
             raise HTTPError("job not found")
@@ -372,7 +373,7 @@ def test_missing_copy_fails_and_releases_schedule(app, fake_rclone, events, monk
         fake_rclone.job_status = missing
         runner.check_and_update_runs()
         assert run.status == "failed" and run.finished_at
-        assert run.bytes_transferred == 512
+        assert run.bytes_transferred == 512 and run.files_transferred == 2
         assert run.id not in runner._active_runs
         assert retries == [run.id]
         assert events[-1][1]["will_retry"]

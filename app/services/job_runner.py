@@ -424,6 +424,9 @@ class JobRunner:
             logger.debug("No live stats for Run #%d: %s", run.id, exc)
             return
         self.suspects.observe_active(run.id, stats.get("transferring"))
+        # A restarted daemon returns an empty group before the next status poll.
+        if not any(stats.get(k) for k in ("bytes", "transfers", "checks", "deletes", "errors")):
+            return
         # Snapshot the totals as the run goes. If rclone dies with the server,
         # nothing can be fetched afterwards and the run would read 0 bytes /
         # 0 files; the last snapshot is then the best record of what it did.
