@@ -495,10 +495,16 @@ class JobRunner:
                 db.session.commit()
                 del self._active_runs[run_id]
 
-                # Auto-retry on failure (never after a safety stop)
+                # A lost sync may already have used its entire deletion allowance.
+                snapshot = (run.get_config_snapshot() or {}) if missing else {}
+                lost_limited_sync = (
+                    snapshot.get("sync_type") == "sync"
+                    and "MaxDelete" in (snapshot.get("config") or {})
+                )
                 will_retry = False
                 if (
                     not success
+                    and not lost_limited_sync
                     and not run.guard
                     and not run.is_dry_run
                     and run_id not in self._pending_retries

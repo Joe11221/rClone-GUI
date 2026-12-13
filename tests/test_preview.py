@@ -409,3 +409,19 @@ def test_temporary_status_failure_keeps_tracking(app, fake_rclone, error):
         fake_rclone.job_status = lambda jobid: {"finished": True, "success": True}
         runner.check_and_update_runs()
         assert run.status == "completed"
+
+
+def test_missing_sync_cannot_spend_delete_limit_again(app, fake_rclone, events):
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job(auto_resume=True, preview_deletes=False, max_delete=5)
+        run = runner.start_job(job, triggered_by="schedule")
+
+        def missing(jobid):
+            raise HTTPError("job not found")
+
+        fake_rclone.job_status = missing
+        runner.check_and_update_runs()
+        assert run.status == "failed"
+        assert not runner._pending_retries
+        assert events[-1][1]["will_retry"] is False
