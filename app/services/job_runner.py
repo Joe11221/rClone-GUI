@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from requests import HTTPError
 from sqlalchemy import or_
 
 from app.extensions import db
@@ -437,8 +438,15 @@ class JobRunner:
 
     def check_and_update_runs(self):
         for run_id, rclone_jobid in list(self._active_runs.items()):
+            missing = False
             try:
                 status = self.rclone.job_status(rclone_jobid)
+            except HTTPError as exc:
+                if str(exc) != "job not found":
+                    continue
+                missing = True
+                # rclone no longer knows the result. Keep the last saved counters.
+                status = {"finished": True, "success": False, "error": "rclone job not found"}
             except Exception:
                 continue
 
@@ -463,8 +471,10 @@ class JobRunner:
                 if status.get("error"):
                     run.error_message = str(status["error"])
 
-                self.collect_errors(run)
-                stats = self._save_final_stats(run)
+                stats = None
+                if not missing:
+                    self.collect_errors(run)
+                    stats = self._save_final_stats(run)
                 # Failures not tied to a file (listing, deleting, ...) only show
                 # up as rclone's last error; keep it if nothing else explains
                 # the failure.
