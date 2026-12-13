@@ -75,7 +75,7 @@ restic has no API, so restic backups run the `restic` command instead (see
 - **Dashboard.** The first line answers "did my backups run?", for example
   "1 of 4 backups needs attention", followed by what to check and the next
   scheduled run. Under that are cards for rclone's connection and version,
-  active transfers, current speed, data transferred in the last 24 hours and
+  active transfers, current speed, bytes from runs that ended in the last 24 hours and
   the 7-day success count. Live transfers sit next to **Up next** (the next
   scheduled runs) and **Quick start** (Run buttons for jobs with no schedule).
   Below, each job shows its state, the reason, its last success and next run,
