@@ -2,6 +2,7 @@ import json
 import logging
 from datetime import datetime, timezone
 
+from requests import HTTPError
 from sqlalchemy import or_
 
 from app.extensions import db
@@ -423,6 +424,9 @@ class JobRunner:
             logger.debug("No live stats for Run #%d: %s", run.id, exc)
             return
         self.suspects.observe_active(run.id, stats.get("transferring"))
+        # A restarted daemon returns an empty group before the next status poll.
+        if not any(stats.get(k) for k in ("bytes", "transfers", "checks", "deletes", "errors")):
+            return
         # Snapshot the totals as the run goes. If rclone dies with the server,
         # nothing can be fetched afterwards and the run would read 0 bytes /
         # 0 files; the last snapshot is then the best record of what it did.
@@ -437,8 +441,15 @@ class JobRunner:
 
     def check_and_update_runs(self):
         for run_id, rclone_jobid in list(self._active_runs.items()):
+            missing = False
             try:
                 status = self.rclone.job_status(rclone_jobid)
+            except HTTPError as exc:
+                if str(exc) != "job not found":
+                    continue
+                missing = True
+                # rclone no longer knows the result. Keep the last saved counters.
+                status = {"finished": True, "success": False, "error": "rclone job not found"}
             except Exception:
                 continue
 
@@ -463,8 +474,10 @@ class JobRunner:
                 if status.get("error"):
                     run.error_message = str(status["error"])
 
-                self.collect_errors(run)
-                stats = self._save_final_stats(run)
+                stats = None
+                if not missing:
+                    self.collect_errors(run)
+                    stats = self._save_final_stats(run)
                 # Failures not tied to a file (listing, deleting, ...) only show
                 # up as rclone's last error; keep it if nothing else explains
                 # the failure.
@@ -484,6 +497,12 @@ class JobRunner:
 
                 db.session.commit()
                 del self._active_runs[run_id]
+
+                # A lost sync may already have used its entire deletion allowance.
+                snapshot = (run.get_config_snapshot() or {}) if missing else {}
+                if snapshot.get("sync_type") == "sync" and "MaxDelete" in (snapshot.get("config") or {}):
+                    self._emit_finished(run)
+                    continue
 
                 # Auto-retry on failure (never after a safety stop)
                 will_retry = False

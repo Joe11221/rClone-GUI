@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timedelta
 
 import pytest
+from requests import ConnectionError, HTTPError
 from sqlalchemy import inspect, text
 
 from app.extensions import db
@@ -352,3 +353,76 @@ def test_migration_adds_columns_to_an_old_database(app):
         assert {"phase", "would_delete", "would_delete_paths"} <= cols
         job_cols = {c["name"] for c in inspect(db.engine).get_columns("job")}
         assert "preview_deletes" in job_cols
+
+
+def test_missing_copy_fails_and_releases_schedule(app, fake_rclone, events, monkeypatch):
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job("copy", auto_resume=True)
+        run = runner.start_job(job, triggered_by="schedule")
+        retries = []
+        monkeypatch.setattr(runner, "_schedule_retry", lambda r, delay: retries.append(r.id))
+        fake_rclone.stats = {"bytes": 512, "transfers": 2}
+        runner.collect_active_errors()
+        fake_rclone.stats = {"bytes": 0, "transfers": 0}
+        runner.collect_active_errors()
+
+        def missing(jobid):
+            raise HTTPError("job not found")
+
+        fake_rclone.job_status = missing
+        runner.check_and_update_runs()
+        assert run.status == "failed" and run.finished_at
+        assert run.bytes_transferred == 512 and run.files_transferred == 2
+        assert run.id not in runner._active_runs
+        assert retries == [run.id]
+        assert events[-1][1]["will_retry"]
+        assert runner.start_job(job, triggered_by="schedule").status == "running"
+
+
+def test_missing_preview_never_launches_sync(app, fake_rclone):
+    with app.app_context():
+        runner = runner_of(app)
+        run = runner.start_job(make_job(auto_resume=True))
+
+        def missing(jobid):
+            raise HTTPError("job not found")
+
+        fake_rclone.job_status = missing
+        runner.check_and_update_runs()
+        assert run.status == "held" and run.guard == "preview_failed"
+        assert not runner._pending_retries
+        assert len(starts(fake_rclone)) == 1
+
+
+@pytest.mark.parametrize("error", [ConnectionError(), HTTPError("server unavailable")])
+def test_temporary_status_failure_keeps_tracking(app, fake_rclone, error):
+    with app.app_context():
+        runner = runner_of(app)
+        run = runner.start_job(make_job("copy"))
+
+        def unavailable(jobid):
+            raise error
+
+        fake_rclone.job_status = unavailable
+        runner.check_and_update_runs()
+        assert run.status == "running"
+        fake_rclone.job_status = lambda jobid: {"finished": True, "success": True}
+        runner.check_and_update_runs()
+        assert run.status == "completed"
+
+
+def test_missing_sync_cannot_spend_delete_limit_again(app, fake_rclone, events):
+    with app.app_context():
+        runner = runner_of(app)
+        job = make_job(auto_resume=True, preview_deletes=False, max_delete=5)
+        run = runner.start_job(job, triggered_by="schedule")
+
+        def missing(jobid):
+            raise HTTPError("job not found")
+
+        fake_rclone.job_status = missing
+        runner.check_and_update_runs()
+        assert run.status == "failed"
+        assert not runner._pending_retries
+        assert events[-1][1]["will_retry"] is False
