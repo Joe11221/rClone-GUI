@@ -174,24 +174,25 @@
                 <div class="progress mb-2" style="height: 25px;">
                     <div class="progress-bar progress-bar-striped progress-bar-animated"
                          role="progressbar" aria-label="Progress of {{ run_name }}"
-                         aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
-                         style="width: 0%">0%</div>
+                         aria-valuetext="Total size unknown" style="width: 100%"></div>
                 </div>
 
                 <div class="run-stats">
                     <dl class="run-stats-group" aria-label="Data">
                         <div><dt>Speed</dt><dd class="transfer-speed">--</dd></div>
                         <div><dt>Transferred</dt><dd class="transfer-bytes">--</dd></div>
-                        <div><dt>Remaining</dt><dd class="transfer-remaining">--</dd></div>
-                        <div><dt>ETA</dt><dd class="transfer-eta">--</dd></div>
+                        <div><dt>Data queued</dt><dd class="transfer-remaining">--</dd></div>
+                        <div><dt>Queue ETA</dt><dd class="transfer-eta">--</dd></div>
                     </dl>
                     <dl class="run-stats-group" aria-label="Files">
-                        <div><dt>Files left</dt><dd class="transfer-files-left">--</dd></div>
+                        <div><dt>Files queued</dt><dd class="transfer-files-left">--</dd></div>
                         <div><dt>New files</dt><dd class="transfer-files">--</dd></div>
                         <div><dt>Unchanged</dt><dd class="transfer-checks">--</dd></div>
                         <div><dt>Errors</dt><dd class="transfer-errors">--</dd></div>
                     </dl>
                 </div>
+
+                <p class="small text-muted mt-2 mb-0">The queue includes transfers in progress. Its size and ETA can grow as rclone finds more files.</p>
 
                 <!-- Currently transferring files -->
                 <div class="mt-3 current-files" style="display: none;">

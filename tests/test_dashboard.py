@@ -60,6 +60,19 @@ def test_kpis_render(app, client, connected):
     assert kpi(html, "week-success") == "1 / 2"
 
 
+def test_rclone_progress_is_limited_to_known_work(app, client, connected):
+    with app.app_context():
+        add_run(add_job("Photos"), status="running")
+
+    running = client.get("/ops/").get_data(as_text=True)
+    for page in (running, client.get("/").get_data(as_text=True)):
+        bar = re.search(r'<div[^>]+role="progressbar"[^>]*>', page).group()
+        assert 'aria-valuetext="Total size unknown"' in bar
+        assert "aria-valuenow" not in bar
+    for label in ("Data queued", "Files queued", "Queue ETA"):
+        assert f"<dt>{label}</dt>" in running
+
+
 def test_disconnected_is_stated_in_words(client):
     html = client.get("/").get_data(as_text=True)
     assert "Disconnected" in html

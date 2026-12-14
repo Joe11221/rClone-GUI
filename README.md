@@ -114,9 +114,10 @@ restic has no API, so restic backups run the `restic` command instead (see
   with the next three run times, and the app interprets it in your `TIMEZONE`. If a run comes
   due while the server is down, Docker starts it when it is less than an hour
   late; the Windows app starts one catch-up run for everything it missed.
-- **Running page.** Live progress over SSE: speed, data transferred and
-  remaining, ETA, files left, new and unchanged files, errors, and the files in
-  flight. **Stop** asks before it stops a run.
+- **Running page.** Live updates show speed, data transferred, new and unchanged
+  files, errors, and individual file progress. Queued bytes, files and ETA cover
+  only the work rclone has found so far, including active transfers. **Stop** asks
+  before it stops a run.
 - **Failures.** The app saves the error for each failed file while the run is
   still going. The Running page shows the newest failures as
   they happen. A run's page puts its failures first, grouped by cause, with a
