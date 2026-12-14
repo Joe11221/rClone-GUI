@@ -364,7 +364,11 @@ class SignIns:
             if process.returncode != 0:
                 raise RemoteSetupError(_failure_message(output))
             job["state"] = "finishing"
-            token = extract_token(output[output.find("--->") + 4 :])
+            # With custom settings rclone returns an encoded config instead of JSON.
+            result = re.search(r"--->\n([^\r\n]+)\n<---End paste", output)
+            if not result or not result[1].strip():
+                raise RemoteSetupError("rclone returned no complete sign-in result. Start again.")
+            token = result[1].strip()
             out = rclone.update_remote(name, state, token)
             _answer_questions(rclone, name, remote_type, out, token, job["notices"])
             job["warning"] = check_remote(rclone, name) or ""
