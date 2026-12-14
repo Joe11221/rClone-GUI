@@ -26,8 +26,7 @@ function setProgress(bar, pct) {
     bar.setAttribute('aria-valuenow', pct);
 }
 
-// No total to measure against (a restic backup without its size scan): a
-// full, moving bar with no number.
+// A moving bar without a percentage when the total is unknown.
 function setIndeterminate(bar, label) {
     bar.style.width = '100%';
     bar.textContent = '';
@@ -234,7 +233,6 @@ window.addEventListener('rclone-stats', function(e) {
         const errorsCol = item.querySelector('.transfer-errors');
         const etaCol = item.querySelector('.transfer-eta');
 
-        // Calculate overall progress from totalBytes (much more stable than per-file average)
         const totalBytes = stats.totalBytes || 0;
 
         if (bytesCol) bytesCol.textContent = formatBytes(displayBytes);
@@ -255,9 +253,10 @@ window.addEventListener('rclone-stats', function(e) {
         if (errorsCol) errorsCol.textContent = errors;
         if (etaCol) etaCol.textContent = formatETA(stats.eta);
 
-        if (restic && stats.noScan) {
+        // Rclone totals only cover work discovered so far, even when the queue drains.
+        if (!restic || stats.noScan) {
             const progressBar = item.querySelector('.progress-bar');
-            if (progressBar) setIndeterminate(progressBar, 'Size not measured');
+            if (progressBar) setIndeterminate(progressBar, restic ? 'Size not measured' : 'Total size unknown');
         } else if (totalBytes > 0) {
             const overallPct = Math.min(100, Math.round((bytes / totalBytes) * 100));
             if (overallPct > (prev.pct || 0)) prev.pct = overallPct;
