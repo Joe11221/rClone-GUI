@@ -1,3 +1,5 @@
+import base64
+import json
 import queue
 import time
 
@@ -262,7 +264,7 @@ class FakeResponse:
 @pytest.fixture()
 def sign_in(monkeypatch):
     """Patches the process and HTTP calls; yields what they received."""
-    seen = {"process": None, "gets": []}
+    seen = {"process": None, "gets": [], "result": TOKEN}
 
     def popen(command, **kwargs):
         seen["process"] = FakeAuthorize(command, **kwargs)
@@ -271,7 +273,7 @@ def sign_in(monkeypatch):
     def get(url, **kwargs):
         seen["gets"].append(url)
         if "code=" in url:
-            seen["process"].end(0, f"Paste the following --->\n{TOKEN}\n<---End paste\n")
+            seen["process"].end(0, f"Paste the following --->\n{seen['result']}\n<---End paste\n")
         elif "error=" in url:
             seen["process"].end(1, "Description: access_denied\n")
         return FakeResponse()
@@ -296,7 +298,11 @@ def start_sign_in(client):
     return response.get_json()["pending"]
 
 
-def test_sign_in_hands_browser_the_provider_page_and_finishes_with_pasted_address(client, rclone, sign_in):
+@pytest.mark.parametrize("encoded", [False, True])
+def test_sign_in_hands_browser_the_provider_page_and_finishes_with_pasted_address(client, rclone, sign_in, encoded):
+    if encoded:
+        config = json.dumps({"token": TOKEN}).encode()
+        sign_in["result"] = base64.urlsafe_b64encode(config).decode().rstrip("=")
     job_id = start_sign_in(client)
     status = wait_for(client, job_id, "signin")
     assert status["auth_url"] == FakeResponse.headers["Location"]
@@ -309,8 +315,18 @@ def test_sign_in_hands_browser_the_provider_page_and_finishes_with_pasted_addres
     assert client.post(f"/settings/remotes/finish/{job_id}", json={"url": pasted}).status_code == 200
     assert wait_for(client, job_id, "done")
     assert sign_in["gets"][-1] == "http://127.0.0.1:53682/?state=abc&code=xyz&scope=drive"
-    assert ("token", TOKEN) in rclone.answers
+    assert ("token", sign_in["result"]) in rclone.answers
     assert "gd" in rclone.remotes
+
+
+@pytest.mark.parametrize("output", ["no result", "Paste --->\n\n<---End paste", "Paste --->\npartial"])
+def test_incomplete_authorization_is_discarded(client, rclone, sign_in, output):
+    job_id = start_sign_in(client)
+    wait_for(client, job_id, "signin")
+    sign_in["process"].end(0, output)
+    assert wait_for(client, job_id, "error")
+    assert not any(state == "token" for state, _ in rclone.answers)
+    assert "gd" not in rclone.remotes
 
 
 def test_desktop_sign_in_lets_rclone_open_the_browser(app, client, rclone, sign_in):
